@@ -352,19 +352,26 @@ export default function DemoChat() {
 
   return (
     <section className="flex h-full flex-col bg-[var(--background)]">
-      <header className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-soft)] bg-[var(--surface)] px-4 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
-          <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[var(--brand-fill)] text-white">
-            <Bot size={19} aria-hidden="true" />
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-soft)] bg-[var(--surface)] px-3 py-2 sm:gap-3 sm:px-4 sm:py-2.5">
+        {/* On a phone the title gets the room: buttons shrink to icons and the tagline hides. */}
+        <div className="flex min-w-0 flex-1 items-center gap-2 sm:gap-2.5">
+          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-[var(--brand-fill)] text-white sm:h-9 sm:w-9">
+            <Bot size={18} aria-hidden="true" />
           </span>
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-black leading-6 sm:text-base">{t.brand}</h1>
-            <p className="truncate text-xs text-[var(--text-subtle)]">{t.tagline}</p>
+            <h1 className="text-[13px]! font-black leading-5! sm:truncate sm:text-base! sm:leading-6!">{t.brand}</h1>
+            <p className="hidden truncate text-xs text-[var(--text-subtle)] sm:block">{t.tagline}</p>
           </div>
         </div>
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
           {messages.length > 0 && (
-            <button type="button" onClick={reset} className="ui-btn ui-btn-ghost flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-bold">
+            <button
+              type="button"
+              onClick={reset}
+              aria-label={t.newChat}
+              title={t.newChat}
+              className="ui-btn ui-btn-ghost flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-bold sm:px-2.5"
+            >
               <RotateCcw size={14} aria-hidden="true" />
               <span className="hidden sm:inline">{t.newChat}</span>
             </button>
@@ -372,10 +379,13 @@ export default function DemoChat() {
           <button
             type="button"
             onClick={() => setLocale(locale === "fa" ? "en" : "fa")}
-            className="ui-btn ui-btn-ghost flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-bold"
+            aria-label={t.language}
+            title={t.language}
+            className="ui-btn ui-btn-ghost flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-xl px-2 text-xs font-bold sm:px-2.5"
           >
             <Languages size={14} aria-hidden="true" />
-            {t.language}
+            <span className="hidden sm:inline">{t.language}</span>
+            <span className="sm:hidden" aria-hidden="true">{locale === "fa" ? "EN" : "فا"}</span>
           </button>
           <button
             type="button"
