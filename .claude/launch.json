@@ -4,14 +4,31 @@
     {
       "name": "frontend",
       "runtimeExecutable": "npm",
-      "runtimeArgs": ["--prefix", "frontend", "run", "dev"],
+      "runtimeArgs": [
+        "--prefix",
+        "frontend",
+        "run",
+        "dev"
+      ],
       "port": 3000
     },
     {
       "name": "backend",
       "runtimeExecutable": "cmd",
-      "runtimeArgs": ["/c", "cd backend && venv\\Scripts\\python.exe -m uvicorn main:app --port 8000"],
+      "runtimeArgs": [
+        "/c",
+        "cd backend && venv\\Scripts\\python.exe -m uvicorn main:app --port 8000"
+      ],
       "port": 8000
+    },
+    {
+      "name": "frontend-demo",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": [
+        "/c",
+        "set NEXT_PUBLIC_DEMO_MODE=1&& npm --prefix frontend run dev -- --port 3100"
+      ],
+      "port": 3100
     }
   ]
 }

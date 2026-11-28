@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "next-env.d.ts",
+    "src/demo/**/*.ts",
+    "src/demo/**/*.tsx",
+    "src/app/**/*.demo.tsx",
+    ".next-demo/types/**/*.ts",
+    ".next-demo/dev/types/**/*.ts"
+  ],
+  "exclude": ["node_modules", "src/demo/__tests__"]
+}

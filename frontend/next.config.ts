@@ -1,6 +1,17 @@
 import type { NextConfig } from "next";
 
+// Public demo build (see DEMO.md). Only *.demo.tsx route files are compiled, so
+// no real page, API route or proxy is part of the bundle, and the browser may
+// connect to nothing but this origin.
+const isDemo = process.env.NEXT_PUBLIC_DEMO_MODE === "1";
+
 const nextConfig: NextConfig = {
+  ...(isDemo ? { pageExtensions: ["demo.tsx", "demo.ts"] } : {}),
+  // Locally the demo builds beside the real app's .next/ instead of over it.
+  ...(isDemo && process.env.VERCEL !== "1" ? { distDir: ".next-demo" } : {}),
+  // Type-check only the demo files, not the real app the demo build leaves out.
+  ...(isDemo ? { typescript: { tsconfigPath: "tsconfig.demo.json" } } : {}),
+
   // Enable standalone output for optimised Docker production images
   output: "standalone",
 
@@ -29,7 +40,9 @@ const nextConfig: NextConfig = {
       "img-src 'self' data: blob: https:",
       // media-src is required to play TTS audio blobs (Audio element + blob: URLs)
       "media-src 'self' blob:",
-      "connect-src 'self' http://127.0.0.1:8000 http://localhost:8000 wss: ws://127.0.0.1:8000 ws://localhost:8000",
+      isDemo
+        ? "connect-src 'self'"
+        : "connect-src 'self' http://127.0.0.1:8000 http://localhost:8000 wss: ws://127.0.0.1:8000 ws://localhost:8000",
       "frame-ancestors 'none'",
       "object-src 'none'",
       "base-uri 'self'",
