@@ -90,6 +90,9 @@ export type SavedChatMessage = {
 
 export type ToolAction =
   | "upload"
+  | "generate-image"
+  | "generate-image-fast"
+  | "edit-image"
   | "troubleshooting"
   | "device-suggestion"
   | "catalyst-suggestion"

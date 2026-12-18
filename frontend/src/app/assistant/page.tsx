@@ -9,7 +9,7 @@ import Link from "next/link";
 import ApprovedCustomerGate from "@/components/ApprovedCustomerGate";
 import type {LibraryResources} from "@/lib/library-resources";
 import {isAppEnvironment} from "@/lib/app-environment";
-import { apiUrl, backendFetch, getCsrfToken } from "@/lib/api";
+import { apiUrl, backendFetch, backendRequestUrl, getCsrfToken } from "@/lib/api";
 import { getOrCreateUserId } from "@/lib/user";
 import { getSavedCustomer } from "@/lib/customer";
 import { GUEST_FREE_QUESTIONS } from "@/lib/guest-gate";
@@ -59,6 +59,7 @@ import {
   formatAnalysisUploadError,
   imageAttachmentAdapter,
   readAnalysisResponse,
+  visualAction,
 } from "@/app/assistant/assistant-helpers";
 
 function AssistantPageInner() {
@@ -403,6 +404,10 @@ ${cleanAnswer}`,
     if (!finalMessage.trim()) return;
 
     const previousMessages = historyOverride || messages;
+    if (visualAction(finalMessage)) {
+      await generateVisual(finalMessage, undefined, previousMessages);
+      return;
+    }
     const userId = getOrCreateUserId();
 
     const userMessage: ChatMessage = {
@@ -445,6 +450,7 @@ ${cleanAnswer}`,
       response_mode: responseMode,
       user_id: activeCustomer ? `customer_${activeCustomer.id}` : userId,
       customer_id: activeCustomer ? activeCustomer.id : undefined,
+      attachment_question_id: [...previousMessages].reverse().find(item => item.detected_domain === "file-analysis" && item.question_id)?.question_id,
       history: previousMessages.map((item) => {
         let content = item.content;
         if (item.attachment) {
@@ -467,7 +473,7 @@ ${cleanAnswer}`,
       });
       controller.signal.throwIfAborted();
 
-      const res = await fetch(apiUrl("/chat/stream"), {
+      const res = await backendFetch(apiUrl("/chat/stream"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(bodyPayload),
@@ -674,6 +680,11 @@ ${cleanAnswer}`,
       if (loading || guestOutOfQuestions) return;
       const prompt = item.content.map((part) => part.type === "text" ? part.text : "").join("");
       const attachment = item.attachments?.[0];
+      const imageAction = visualAction(prompt);
+      if (imageAction) {
+        await generateVisual(prompt, attachment?.file && attachment.type === "image" ? attachment.file : undefined);
+        return;
+      }
       if (attachment?.file && customer) {
         const type = item.metadata.custom?.analysisType;
         const analysisType = typeof type === "string" ? type : "general";
@@ -687,6 +698,46 @@ ${cleanAnswer}`,
       }
     },
   });
+
+  async function generateVisual(prompt: string, file?: File, previousMessages = messages) {
+    if (!customer) { router.push("/customer-register"); return; }
+    const editing = visualAction(prompt) === "edit" || !!file;
+    const previous = [...previousMessages].reverse().find(message => message.detected_domain === "image-generation" && message.question_id);
+    const userMessage: ChatMessage = { role: "user", content: prompt, ...(file ? { attachment: { name: file.name, kind: "image" as const, status: "done" as const } } : {}) };
+    if (editing && !file && !previous) {
+      setMessages([...previousMessages, userMessage, { role: "assistant", content: isEn ? "Attach an image to edit first." : "ابتدا تصویر مورد نظر را پیوست کنید." }]);
+      return;
+    }
+    setLoading(true);
+    setShowTools(false);
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+    setMessages([...previousMessages, userMessage]);
+    try {
+      const sessionId = await ensureCustomerSession(prompt);
+      await saveCustomerChatMessage(sessionId, "user", prompt, {});
+      const data = new FormData();
+      data.append("prompt", prompt);
+      if (/^(?:ساخت تصویر سریع|generate image fast)\s*[:：]/i.test(prompt)) data.append("speed", "fast");
+      if (file) data.append("file", file);
+      else if (editing && previous?.question_id) data.append("previous_question_id", String(previous.question_id));
+      const response = await backendFetch(apiUrl("/generate-image"), { method: "POST", body: data, signal: controller.signal });
+      const result = await readAnalysisResponse(response);
+      if (typeof result.image_url !== "string") throw new Error("Image response missing");
+      const assistant: ChatMessage = {
+        role: "assistant", content: editing ? (isEn ? "Edited image" : "تصویر ویرایش‌شده") : (isEn ? "Generated image" : "تصویر تولیدشده"),
+        detected_domain: "image-generation", question_id: result.question_id as number | undefined,
+        attachment: { name: result.file_name || "image.png", kind: "image", status: "done", previewUrl: backendRequestUrl(apiUrl(result.image_url)) },
+      };
+      await saveCustomerChatMessage(sessionId, "assistant", assistant.content, { detected_domain: assistant.detected_domain, question_id: assistant.question_id, attachment: assistant.attachment, file_url: result.image_url });
+      setMessages([...previousMessages, userMessage, assistant]);
+    } catch (error) {
+      setMessages([...previousMessages, userMessage, { role: "assistant", content: controller.signal.aborted ? (isEn ? "Cancelled" : "لغو شد") : formatAnalysisUploadError(error, "image", isEn) }]);
+    } finally {
+      abortControllerRef.current = null;
+      setLoading(false);
+    }
+  }
 
   async function stageImage(file: File) {
     if (!customer || !file.type.startsWith("image/")) return;
@@ -931,6 +982,10 @@ ${cleanAnswer}`,
   function handleToolClick(action: ToolAction) {
     if (!customer) { router.push("/customer-register"); return; }
     setShowTools(false);
+    if (action === "generate-image" || action === "generate-image-fast" || action === "edit-image") {
+      syncComposerMessage(action === "edit-image" ? (isEn ? "Edit image: " : "ویرایش تصویر: ") : action === "generate-image-fast" ? (isEn ? "Generate image fast: " : "ساخت تصویر سریع: ") : (isEn ? "Generate image: " : "ساخت تصویر: "));
+      return;
+    }
     if (action === "upload") {
       uploadInputRef.current?.click();
       return;

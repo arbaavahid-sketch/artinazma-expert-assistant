@@ -24,6 +24,12 @@ _cache: Dict[str, Dict] = {}
 
 MANUAL_ARTINAZMA_RESOURCES = [
     {
+        "keywords": ["chromatec", "chromatek", "کروماتک", "کروماتک کریستال"],
+        "title": "Chromatec-Crystal 5000 Gasoline Analyzer — Application Note for ASTM D4815 and ASTM D5580",
+        "url": "https://artinazma.net/wp-content/uploads/2024/03/09_112_6026.-Gasoline.-ASTM-4815_-5580.pdf",
+        "image_url": "",
+    },
+    {
         "keywords": [
             "spectroscan se",
             "spectroscan",
@@ -462,6 +468,11 @@ def find_artinazma_resources(
             "images": [],
             "resources_found": False,
         }
+
+    manual = find_manual_resource(message)
+    manual_links = [link for link in manual["links"] if link["url"].rstrip("/") != ARTINAZMA_BASE_URL]
+    if manual_links:
+        return {"links": manual_links[:max_results], "images": manual["images"], "resources_found": True}
 
     index_result = search_artinazma_index(message, max_results=max_results)
 

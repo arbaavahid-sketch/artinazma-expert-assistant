@@ -85,3 +85,11 @@ export function formatAnalysisUploadError(error: unknown, kind: "file" | "image"
     ? `Upload or analysis failed for this ${label}: ${message}`
     : `خطا در آپلود یا تحلیل ${label}: ${message}`;
 }
+
+
+export function visualAction(prompt: string): "generate" | "edit" | null {
+  const text = prompt.trim();
+  if (/^(?:ویرایش تصویر|edit image)\s*[:：]|(?:تصویر|عکس).{0,80}(?:ویرایش کن|اصلاح کن|تغییر بده)|^edit (?:this |the )?(?:image|picture|photo)/i.test(text)) return "edit";
+  if (/^(?:ساخت تصویر(?: سریع)?|generate image(?: fast)?)\s*[:：]|(?:تصویر|عکس).{0,80}(?:بساز|تولید کن|طراحی کن|ایجاد کن)|^(?:generate|create|draw) (?:an? |the )?(?:image|illustration|picture)/i.test(text)) return "generate";
+  return null;
+}

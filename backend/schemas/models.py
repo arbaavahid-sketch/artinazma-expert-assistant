@@ -19,6 +19,7 @@ class ChatRequest(BaseModel):
     user_id: Optional[str] = "anonymous"
     customer_id: Optional[int] = None
     context: Optional[str] = None  # External context (e.g. from analyze page)
+    attachment_question_id: Optional[int] = Field(default=None, ge=1)
     laboratory: Optional[LaboratorySnapshot] = None
     # نام بازدیدکننده‌ای که حساب ندارد ولی در کارت تماس نامش را داده —
     # تا در پنل ادمین «پرسنده» معلوم باشد، نه یک شناسهٔ گمنام.

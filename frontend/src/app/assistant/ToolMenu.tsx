@@ -6,6 +6,8 @@
 
 import {
   Paperclip,
+  ImagePlus,
+  Pencil,
   Wrench,
   Settings,
   FlaskConical,
@@ -22,6 +24,18 @@ export const tools: {
   {
     action: "upload",
     icon: "📎",
+  },
+  {
+    action: "generate-image",
+    icon: "",
+  },
+  {
+    action: "generate-image-fast",
+    icon: "",
+  },
+  {
+    action: "edit-image",
+    icon: "",
   },
   {
     action: "troubleshooting",
@@ -42,6 +56,9 @@ export const tools: {
 ];
 
 const toolLabels: Record<ToolAction, { fa: string; en: string }> = {
+  "generate-image": { fa: "ساخت تصویر", en: "Generate image" },
+  "generate-image-fast": { fa: "ساخت تصویر سریع", en: "Generate image fast" },
+  "edit-image": { fa: "ویرایش تصویر", en: "Edit image" },
   upload: { fa: "آپلود فایل یا عکس", en: "Upload file or image" },
   troubleshooting: { fa: "عیب‌یابی تجهیزات", en: "Equipment troubleshooting" },
   "device-suggestion": { fa: "پیشنهاد دستگاه", en: "Device suggestion" },
@@ -51,6 +68,8 @@ const toolLabels: Record<ToolAction, { fa: string; en: string }> = {
 
 export function getToolIcon(action: ToolAction): LucideIcon {
   if (action === "upload") return Paperclip;
+  if (action === "generate-image" || action === "generate-image-fast") return ImagePlus;
+  if (action === "edit-image") return Pencil;
   if (action === "troubleshooting") return Wrench;
   if (action === "device-suggestion") return Settings;
   if (action === "catalyst-suggestion") return FlaskConical;

@@ -21,6 +21,7 @@ def save_expert_question(
     question: str, answer: str, sources: List[Dict[str, Any]], detected_domain: str,
     response_time_ms: int = None,
     metadata: Dict[str, Any] | None = None,
+    asset: tuple[str, bytes] | None = None,
 ) -> int:
     conn = get_connection()
     cursor = conn.cursor()
@@ -48,10 +49,28 @@ def save_expert_question(
 
     question_id = cursor.lastrowid
 
+    if asset is not None:
+        try:
+            cursor.execute("INSERT INTO analysis_assets (question_id, customer_id, media_type, content) VALUES (?, ?, ?, ?)",
+                           (question_id, metadata["customer_id"], asset[0], asset[1]))
+        except Exception:
+            conn.rollback()
+            conn.close()
+            raise
+
     conn.commit()
     conn.close()
 
     return question_id
+
+
+def get_analysis_asset(question_id: int, customer_id: int, media_type: str) -> bytes | None:
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT content FROM analysis_assets WHERE question_id=? AND customer_id=? AND media_type=?",
+            (question_id, customer_id, media_type),
+        ).fetchone()
+        return bytes(row["content"]) if row else None
 
 
 def get_recent_questions(limit: int = 20) -> List[Dict[str, Any]]:

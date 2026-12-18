@@ -37,4 +37,4 @@ def read_pdf_text(file_path: str) -> str:
         if page_text:
             text += page_text + "\n"
 
-    return normalize_persian_text(text)[:12000]
+    return normalize_persian_text(text)[:100_000]

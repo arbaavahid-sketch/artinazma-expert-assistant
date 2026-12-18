@@ -2,7 +2,7 @@
 
 import {reportFontCSS} from '@/lib/report-font';
 import { useState } from "react";
-import { apiUrl, backendRequestUrl, getCsrfToken } from "@/lib/api";
+import { apiUrl, backendFetch, backendRequestUrl, getCsrfToken } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import WorkspaceSectionHeader from "@/components/WorkspaceSectionHeader";
 import styles from "@/components/workspace-pages.module.css";
@@ -477,10 +477,10 @@ ${htmlBody}
     ]);
 
     try {
-      const res = await fetch(apiUrl("/chat"), {
+      const res = await backendFetch(apiUrl("/chat"), {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ message: question, context, history }),
+        body: JSON.stringify({ message: question, context, history, attachment_question_id: analysisSources.length === 1 ? analysisSources[0].id : undefined }),
       });
       const data = await res.json();
       const answer = data.answer || data.response || (isEn ? "No answer received." : "پاسخی دریافت نشد.");

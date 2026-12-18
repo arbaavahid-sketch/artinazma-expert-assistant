@@ -330,6 +330,15 @@ def init_db():
         )
         """)
 
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS analysis_assets (
+            question_id INTEGER PRIMARY KEY REFERENCES expert_questions(id) ON DELETE CASCADE,
+            customer_id INTEGER NOT NULL,
+            media_type TEXT NOT NULL,
+            content BLOB NOT NULL
+        )
+        """)
+
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_questions_created ON expert_questions(created_at)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_questions_domain ON expert_questions(detected_domain)")
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_questions_rating ON expert_questions(user_rating)")

@@ -581,6 +581,9 @@ function MessageBubble({
                     />
                   </div>
                 )}
+              {item.detected_domain === "image-generation" && item.attachment.previewUrl && (
+                <a href={item.attachment.previewUrl} download={item.attachment.name} target="_blank" rel="noreferrer" className="font-bold underline">{isEn ? "Download image" : "دانلود تصویر"}</a>
+              )}
               <div>{isEn ? "Name:" : "نام:"} {item.attachment.name}</div>
               {item.attachment.analysisType && (
                 <div>{isEn ? "Analysis type:" : "نوع تحلیل:"} {item.attachment.analysisType}</div>

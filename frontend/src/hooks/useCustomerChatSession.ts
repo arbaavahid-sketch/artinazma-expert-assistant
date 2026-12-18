@@ -10,7 +10,7 @@
 
 import { useCallback } from "react";
 import type { Dispatch, SetStateAction } from "react";
-import { apiUrl, customerFetch } from "@/lib/api";
+import { backendRequestUrl, apiUrl, customerFetch } from "@/lib/api";
 import { getSavedCustomer, makeSessionTitle } from "@/lib/customer";
 import type { Customer, ChatMessage, SavedChatMessage } from "@/lib/chat-types";
 
@@ -139,10 +139,9 @@ export function useCustomerChatSession({
             ? {
                 ...item.metadata.attachment,
                 previewUrl:
-                  item.metadata.attachment.previewUrl ||
-                  (item.metadata.file_url
-                    ? apiUrl(item.metadata.file_url as string)
-                    : undefined),
+                  item.metadata.file_url
+                  ? backendRequestUrl(apiUrl(item.metadata.file_url as string))
+                  : item.metadata.attachment.previewUrl,
               }
             : undefined,
         }),

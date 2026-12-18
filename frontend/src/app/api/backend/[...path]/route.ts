@@ -67,6 +67,11 @@ async function proxy(
       responseHeaders.set("content-type", responseContentType);
     }
 
+    for (const name of ["cache-control", "content-disposition", "retry-after", "x-accel-buffering"]) {
+      const value = res.headers.get(name);
+      if (value) responseHeaders.set(name, value);
+    }
+
     // The backend can set MULTIPLE cookies on a single response
     // (e.g. artin_jwt + artin_csrf on login). res.headers.get("set-cookie")
     // collapses them into one comma-joined string, which corrupts the cookies

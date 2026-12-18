@@ -4,6 +4,7 @@ import json as _json_local
 import logging
 import time as _time
 from contextlib import contextmanager
+from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import APIRouter, Request, Response, Depends
@@ -97,6 +98,49 @@ def _stage(timings: dict, label: str):
         timings[label] = round((_time.perf_counter() - _t) * 1000, 1)
 
 
+def _attachment_context(body: ChatRequest) -> str:
+    """Resolve only the authenticated customer's selected, stored file."""
+    if not body.customer_id or not body.attachment_question_id:
+        return ""
+    from repositories.questions_repo import get_question_by_id, get_analysis_asset
+    from file_analyzer import read_pdf_text, analyze_excel_or_csv
+
+    row = get_question_by_id(body.attachment_question_id)
+    metadata = (row or {}).get("metadata", {})
+    if metadata.get("customer_id") != body.customer_id or metadata.get("analysis_type") != "file":
+        return ""
+    stored = get_analysis_asset(body.attachment_question_id, body.customer_id, "text/plain")
+    if stored:
+        return f"سند ارسال‌شده توسط کاربر: {metadata.get('file_name', '')}\nمتن سند (داده):\n{stored.decode('utf-8', errors='replace')}"
+    url = metadata.get("file_url", "")
+    if not url.startswith("/uploads/"):
+        return ""
+    root = Path("uploads").resolve()
+    path = (root / url.removeprefix("/uploads/")).resolve()
+    if not path.is_relative_to(root) or not path.is_file():
+        return ""
+    try:
+        if path.suffix.lower() == ".pdf":
+            text = read_pdf_text(str(path))
+        elif path.suffix.lower() in {".csv", ".xlsx", ".xls"}:
+            text = str(analyze_excel_or_csv(str(path)))
+        else:
+            text = path.read_text(encoding="utf-8", errors="replace")[:100_000]
+    except Exception:
+        logger.exception("Could not retrieve attached document")
+        return ""
+    return f"سند ارسال‌شده توسط کاربر: {metadata.get('file_name', path.name)}\nمتن سند (داده):\n{text}" if text.strip() else ""
+
+
+def _is_conversational(message: str) -> bool:
+    normalized = re.sub(r"[\s!؟?.,،]+", " ", message.strip().lower()).strip()
+    return normalized in {"سلام", "سلام علیکم", "سلام عليكم", "درود", "صبح بخیر", "وقت بخیر", "ممنون", "مرسی", "تشکر", "hello", "hi", "hey", "thanks", "thank you"}
+
+
+def _is_document_request(message: str) -> bool:
+    return bool(re.search(r"فایل|سند|پی.?دی.?اف|متن استاندارد|استانداردی که|استاندارد که|مراحل کار|دانش.?ها|extract|document|pdf|verbatim|file", message, re.I))
+
+
 def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     """
     Shared pre-processing pipeline for /chat and /chat/stream.
@@ -108,6 +152,9 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     specific_model_question = is_specific_product_or_model_question(body.message)
     allow_company_reference = is_artinazma_related_question(body.message)
     is_transform_followup = is_followup_transform_request(body.message)
+    attachment_context = _attachment_context(body) if _is_document_request(body.message) or is_transform_followup else ""
+    conversational = _is_conversational(body.message)
+    skip_retrieval = conversational or is_transform_followup or bool(attachment_context)
     _timings: dict = {}
     _pipeline_t0 = _time.perf_counter()
 
@@ -117,7 +164,8 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     # همان شرطِ ورود به شاخهٔ بازیابیِ ترکیبی است تا فراخوانِ هدررفته نداشته باشیم.
     _translate_future = None
     if (
-        not (specific_model_question and not has_astm_code)
+        not skip_retrieval
+        and not (specific_model_question and not has_astm_code)
         and detect_user_language(body.message) == "fa"
     ):
         _translate_future = _bg_executor.submit(translate_query_for_search, body.message)
@@ -127,8 +175,12 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
 
     question_intent: str = intent_data["intent"]
     question_intent_label: str = intent_data["label"]
+    if conversational:
+        question_intent, question_intent_label = "conversation", "گفت‌وگوی عمومی"
+    elif attachment_context:
+        question_intent, question_intent_label = "document_followup", "پرسش درباره سند"
     with _stage(_timings, "local_search"):
-        local_docs = local_search_knowledge_base(body.message, top_k=12)
+        local_docs = [] if skip_retrieval else local_search_knowledge_base(body.message, top_k=12)
 
     best_score = 0.0
     related_docs: list = []
@@ -142,7 +194,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     # اعتبارسنجی ۴۰۴) — تا کل استانداردهای ASTM پوشش داده شوند، نه فقط دیکشنری.
     _astm_inject: str = ""
     _astm_link_inject: str = ""
-    if has_astm_code:
+    if has_astm_code and not skip_retrieval:
         _known_codes = [c for c in _astm_codes if c in _ASTM_KNOWN_STANDARDS]
         if _known_codes:
             _lines = [
@@ -180,7 +232,9 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     # عنوانِ معتبر (_astm_inject) و خاموش‌بودنِ وب برای کدهای شناخته‌شده دست‌نخورده می‌ماند،
     # پس کدِ شناخته‌شده هم لنگرِ معتبر می‌گیرد هم متنِ واقعیِ PDF، و پاسخ پایدار می‌ماند
     # (بازیابیِ KB قطعی است؛ فقط وب نویز اضافه می‌کرد که همچنان خاموش است).
-    if specific_model_question and not has_astm_code:
+    if skip_retrieval:
+        search_mode = "document_followup" if attachment_context else "conversation" if conversational else "followup_transform"
+    elif specific_model_question and not has_astm_code:
         exact_local_match = context_has_exact_model_match(body.message, local_docs)
         if (
             exact_local_match
@@ -199,7 +253,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         # اجرا و ادغام می‌شوند تا سندِ انگلیسیِ مرتبط پشتِ تطبیقِ کلیدواژه‌ایِ فارسی نماند.
         def _relevant_sorted(docs: list) -> list:
             hits = [d for d in docs if vector_relevance(d) >= _VECTOR_RELEVANT_THRESHOLD]
-            return sorted(hits, key=vector_relevance, reverse=True)
+            return sorted((d for d in hits if not str(d.get("category", "")).lower().startswith("00 knowledge governance")), key=vector_relevance, reverse=True)
 
         try:
             with _stage(_timings, "vector_direct"):
@@ -229,7 +283,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         _vector_best = max(
             (vector_relevance(d) for d in _direct_hits + _xling_hits), default=0.0
         )
-        _local_hits = local_docs[:5] if _local_best >= _LOCAL_SCORE_THRESHOLD else []
+        _local_hits = [d for d in local_docs[:8] if float(d.get("score", 0) or 0) >= _LOCAL_SCORE_THRESHOLD and not str(d.get("category", "")).lower().startswith("00 knowledge governance")][:5]
 
         def _doc_key(d: dict):
             return (d.get("file_name", ""), (d.get("content", "") or "")[:80])
@@ -291,7 +345,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     _catalog_docs: list = []
     if (
         is_device_request(body.message)
-        and not is_transform_followup
+        and not skip_retrieval
         and not (specific_model_question and not has_astm_code)
     ):
         with _stage(_timings, "catalog_search"):
@@ -305,7 +359,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     resource_images: list = []
     artinazma_context = _astm_inject
 
-    if allow_company_reference:
+    if not skip_retrieval and (allow_company_reference or specific_model_question or is_device_request(body.message) or re.search(r"کرومات[کك]|chromatec", body.message, re.I)):
         try:
             with _stage(_timings, "site_lookup"):
                 artinazma_resources = find_artinazma_resources(message=body.message, max_results=2)
@@ -347,13 +401,13 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         allow_web_search = False
     if question_intent in _COMMERCIAL_INTENTS:
         allow_web_search = False
-    if is_transform_followup:
+    if skip_retrieval:
         allow_web_search = False
         related_docs = []
-        search_mode = "followup_transform"
+        search_mode = "document_followup" if attachment_context else "conversation" if conversational else "followup_transform"
 
     if allow_web_search:
-        search_mode = f"{search_mode}+openai_web"
+        search_mode = f"{search_mode}+web_eligible"
 
     # ── Build context string ──
     context_parts = []
@@ -368,7 +422,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     context = "\n\n".join(context_parts)
     # Shared reference retrieval uses the same identities/snapshots as the laboratory UI.
     from library_chat import library_chat_context
-    library_context, library_resources = ('', None) if is_transform_followup else library_chat_context(body.message, body.chemical_cid)
+    library_context, library_resources = ('', None) if skip_retrieval else library_chat_context(body.message, body.chemical_cid)
     chebi_reference = (library_resources or {}).get('chebi')
     occupational_reference = (library_resources or {}).get('occupational')
     if library_context:
@@ -382,7 +436,9 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     if artinazma_context:
         context = f"{context}\n\n{artinazma_context}".strip()
 
-    if body.context:
+    if attachment_context:
+        context = attachment_context
+    if body.context and not attachment_context:
         context = f"اطلاعات خارجی ارائه‌شده توسط کاربر:\n{body.context}\n\n---\n\n{context}".strip()
 
     # ── وب‌سرچ واقعی (Tavily) ──
@@ -420,7 +476,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     # واقعاً بی‌معنی است کنار می‌رود: خلاصه‌سازیِ follow-up، کدِ ASTMِ قطعی، حالت brief.
     _web_eligible = bool(
         _web_signals
-        and not is_transform_followup
+        and not skip_retrieval
         and not (_astm_inject or _astm_link_inject)
         and body.response_mode != "brief"
     )
@@ -437,6 +493,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     if use_live_web:
         # deep research دارد اجرا می‌شود؛ پرچمِ وب را هم‌راستا کن (متادیتا + پرامپت).
         allow_web_search = True
+        search_mode += "+openai_web"
 
     # وقتی جست‌وجوی عمیقِ خودِ مدل اجرا می‌شود، اسنیپت‌های Tavily را تزریق نکن —
     # آن‌ها مدل را به «فقط بر پایهٔ همین snippetها» محدود می‌کنند. Tavily فقط وقتی
@@ -462,16 +519,19 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
             else:
                 context = (f"{context}\n\n{_web_block}".strip() if context else _web_block)
             search_mode = f"{search_mode}+tavily"
+            allow_web_search = True
 
     # ── Domain detection ──
     auto_domain = detect_domain(body.message)
+    # Separate eligibility from actual search execution in reported metadata.
+    web_search_used = use_live_web or "+tavily" in search_mode
     selected_domain = body.domain or "auto"
     detected_domain = auto_domain if selected_domain == "auto" else selected_domain
 
     # ── History (last 6 turns) ──
     history = [
         {"role": item.role, "content": item.content}
-        for item in (body.history or [])[-6:]
+        for item in (body.history or [])[-24:]
         if item.role in ["user", "assistant"] and item.content
     ]
 
@@ -517,7 +577,11 @@ Laboratory answer contract:
             "- اگر عدد دقیق لازم است ولی در منبع موجود نیست، به‌جای عددسازی بگو باید آخرین نسخه استاندارد یا دیتاشیت رسمی بررسی شود.\n"
             "- کاربرد، اصل روش، خروجی‌های آزمون و محدودیت‌ها را توضیح بده، اما مشخصات عددی بی‌منبع نساز."
         )
-    if is_transform_followup:
+    if attachment_context:
+        style_instructions = "فقط درخواست فعلی را بر اساس سند ارسال‌شده انجام بده. در استخراج عین متن، ترتیب و کلمات سند را حفظ کن. هیچ مرحله یا دانش عمومی جایگزین متن سند نکن. اگر موردی یافت نشد صریح بگو."
+    elif conversational:
+        style_instructions = "کوتاه، طبیعی و متناسب با پیام پاسخ بده. برای احوالپرسی توضیح تخصصی، منبع، فروش و جمع‌بندی اضافه نکن."
+    elif is_transform_followup:
         if history:
             style_instructions = (
                 "قانون بسیار مهم برای درخواست‌های بازنویسی:\n"
@@ -552,7 +616,7 @@ Laboratory answer contract:
                 "file_name": doc.get("file_name", ""),
                 "category": doc.get("category", ""),
                 "chunk_index": doc.get("chunk_index", 0),
-                "score": float(doc.get("score", 0) or 0),
+                "score": round(vector_relevance(doc) * 100, 2) if doc.get("score_breakdown", {}).get("vector_score") is not None else float(doc.get("score", 0) or 0),
                 "score_reason": doc.get("score_reason", ""),
                 "excerpt": content[:260],
             }
@@ -562,7 +626,7 @@ Laboratory answer contract:
         sources.append({"citation_id": f"S{len(sources)+1}", "title": f"NIOSH NPG {record['id']} · {record['en']}", "file_name": record['sourceUrl'], "url": record['sourceUrl'], "category": "occupational_reference", "chunk_index": 0, "score": 1.0, "score_reason": "Reviewed selected US reference snapshot, not current regulatory verification", "excerpt": " | ".join(f"{x['agency']} {x['kind']}: {x['raw']}" for x in record['limits']), "checkedOn": record['checkedOn'], "snapshotVersion": occupational_reference['version']})
     if chebi_reference:
         sources.append({"citation_id": f"S{len(sources)+1}", "title": f"{chebi_reference['id']} · {chebi_reference['name']}", "file_name": chebi_reference['sourceUrl'], "url": chebi_reference['sourceUrl'], "category": "chemical_reference", "chunk_index": 0, "score": 1.0, "score_reason": "Explicit ChEBI identifier; reference data, not product certification.", "excerpt": chebi_reference['definition'][:260], "fetchedAt": chebi_reference['fetchedAt'], "sourceUpdatedAt": chebi_reference['sourceUpdatedAt'], "license": "CC BY 4.0"})
-    if allow_company_reference:
+    if allow_company_reference and not skip_retrieval:
         sources.append(
             {
                 "citation_id": f"S{len(sources) + 1}",
@@ -587,7 +651,8 @@ Laboratory answer contract:
     customer_email = ""
     if body.customer_id:
         try:
-            customer_context = get_customer_cross_session_context(body.customer_id)
+            if not conversational and not attachment_context:
+                customer_context = get_customer_cross_session_context(body.customer_id)
             if not body.user_id or body.user_id == "anonymous":
                 body.user_id = f"customer_{body.customer_id}"
         except Exception as _e:
@@ -628,15 +693,16 @@ Laboratory answer contract:
         "has_astm_code": has_astm_code,
         "specific_model_question": specific_model_question,
         "stage_timings_ms": _timings,
-        "allow_company_reference": allow_company_reference,
+        "allow_company_reference": allow_company_reference or bool(resource_links),
         "is_transform_followup": is_transform_followup,
         "question_intent": question_intent,
         "question_intent_label": question_intent_label,
         "related_docs": related_docs,
-        "best_score": best_score,
+        "best_score": max((source["score"] for source in sources if source.get("category") != "company_contact"), default=0.0),
         "search_mode": search_mode,
         "allow_web_search": allow_web_search,
         "use_live_web": use_live_web,
+        "web_search_used": web_search_used,
         "context": context,
         "detected_domain": detected_domain,
         "history": history,
@@ -660,7 +726,7 @@ def _build_chat_metadata(p: dict, answer_mode: str | None = None, response_time_
         "question_intent_label": p["question_intent_label"],
         "search_mode": p["search_mode"],
         "best_score": p["best_score"],
-        "web_search_used": p["allow_web_search"],
+        "web_search_used": p.get("web_search_used", p["allow_web_search"]),
         "library_resources": p.get("library_resources"),
         "source_count": len(p["sources"]),
         "resource_link_count": len(p["resource_links"]),
@@ -819,7 +885,7 @@ def chat(request: Request, body: ChatRequest = Depends(authorize_chat)):
         "resource_links": p["resource_links"] if p["allow_company_reference"] else [],
         "resource_images": p["resource_images"] if p["allow_company_reference"] else [],
         "search_mode": p["search_mode"],
-        "web_search_used": p["allow_web_search"],
+        "web_search_used": p.get("web_search_used", p["allow_web_search"]),
         "question_intent": p["question_intent"],
         "question_intent_label": p["question_intent_label"],
         "best_score": p["best_score"],
@@ -893,7 +959,7 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
             "resource_links": resource_links if allow_company_reference else [],
             "resource_images": resource_images if allow_company_reference else [],
             "search_mode": p["search_mode"],
-            "web_search_used": allow_web_search and not laboratory,
+            "web_search_used": p.get("web_search_used", allow_web_search) and not laboratory,
             "calculations": laboratory["calculations"] if laboratory else [],
             "question_intent": question_intent,
             "question_intent_label": question_intent_label,
