@@ -10,17 +10,12 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Query
 from starlette.websockets import WebSocketState
 
 from ai_service import ask_expert_assistant_stream
-from intent_service import detect_question_intent
-from knowledge_service import search_knowledge_base
-from local_search_service import local_search_knowledge_base
-from site_resource_service import find_artinazma_resources
 from db_service import (
     save_expert_question,
     save_user_memory,
-    detect_domain,
     save_chat_message,
-    get_customer_cross_session_context,
 )
+from schemas.models import ChatRequest
 from auth_service import verify_access_token
 from ws_ticket_service import consume_ticket
 
@@ -146,70 +141,33 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
     await _send_safe(ws, {"type": "typing_start", "request_id": request_id})
 
     try:
-        intent_result = detect_question_intent(message)
-        question_intent = intent_result.get("intent", "general")
-        question_intent_label = intent_result.get("label", "general")
-        detected_domain = detect_domain(message)
+        from routes.chat import _build_chat_pipeline, _build_chat_metadata
 
-        local_results = local_search_knowledge_base(message)
-        local_score = local_results[0]["score"] if local_results else 0
-        related_docs = local_results[:3] if local_score >= 10 else []
-
-        sources = []
-        context = ""
-        search_mode = "none"
-
-        if local_score >= 10:
-            search_mode = "local"
-            context = "\n\n---\n\n".join(
-                f"[{d['filename']}]\n{d['content']}" for d in related_docs
-            )
-            sources = list({d["filename"] for d in related_docs})
-        elif local_score >= 5:
-            try:
-                ai_results = search_knowledge_base(message, top_k=3)
-                if ai_results:
-                    search_mode = "ai_vector"
-                    context = "\n\n---\n\n".join(
-                        f"[{d['filename']}]\n{d['content']}" for d in ai_results
-                    )
-                    sources = list({d["filename"] for d in ai_results})
-                    related_docs = ai_results
-            except Exception:
-                pass
-
-        resource_links = []
-        resource_images = []
-        try:
-            site_res = find_artinazma_resources(message)
-            resource_links = site_res.get("links", [])[:5]
-            resource_images = site_res.get("images", [])[:3]
-        except Exception:
-            pass
-
-        customer_context = ""
-        if customer_id:
-            try:
-                customer_context = get_customer_cross_session_context(int(customer_id))
-            except Exception:
-                pass
-
-        allow_web_search = question_intent in (
-            "technical_general", "troubleshooting", "standard_method",
-            "comparison", "equipment_recommendation",
+        body = ChatRequest(
+            message=message, history=history,
+            customer_id=int(customer_id) if customer_id else None,
+            user_id=f"customer_{customer_id}" if customer_id else "anonymous",
         )
+        pipeline = await asyncio.to_thread(
+            _build_chat_pipeline, body, ws.client.host if ws.client else "",
+        )
+        detected_domain = pipeline["detected_domain"]
+        context = pipeline["context"]
+        sources = pipeline["sources"]
+        # Preserve the WebSocket protocol's filename list for existing clients.
+        source_names = list(dict.fromkeys(source["file_name"] for source in sources))
 
         await _send_safe(ws, {
             "type": "meta",
             "request_id": request_id,
             "detected_domain": detected_domain,
-            "sources": sources,
-            "resource_links": resource_links,
-            "resource_images": resource_images,
-            "search_mode": search_mode,
-            "web_search_used": allow_web_search,
-            "question_intent": question_intent,
-            "question_intent_label": question_intent_label,
+            "sources": source_names,
+            "resource_links": pipeline["resource_links"],
+            "resource_images": pipeline["resource_images"],
+            "search_mode": pipeline["search_mode"],
+            "web_search_used": pipeline["web_search_used"],
+            "question_intent": pipeline["question_intent"],
+            "question_intent_label": pipeline["question_intent_label"],
         })
 
         full_answer = ""
@@ -217,10 +175,11 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
             for chunk in ask_expert_assistant_stream(
                 message=message,
                 context=context,
-                history=history,
+                history=pipeline["history"],
                 domain=detected_domain,
-                allow_web_search=allow_web_search,
-                customer_context=customer_context,
+                allow_web_search=pipeline["allow_web_search"],
+                customer_context=pipeline["customer_context"],
+                use_live_web=pipeline["use_live_web"],
             ):
                 full_answer += chunk
                 await _send_safe(ws, {
@@ -248,6 +207,7 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
                 answer=full_answer,
                 sources=sources,
                 detected_domain=detected_domain,
+                metadata=_build_chat_metadata(pipeline, "ai"),
             )
             if customer_id and customer_id != "anonymous":
                 memory_id = save_user_memory(

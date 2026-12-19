@@ -14,6 +14,7 @@ Environment variables:
 import hashlib
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger("artin_qdrant")
@@ -215,7 +216,7 @@ def keyword_candidates(terms: List[str], limit: int = 40) -> List[Dict[str, Any]
     if not conditions:
         return []
 
-    flt = Filter(should=conditions, minimum_should_match=1)
+    flt = Filter(should=conditions)
     try:
         records, _ = client.scroll(
             collection_name=COLLECTION,
@@ -254,6 +255,35 @@ def file_exists(file_name: str) -> bool:
         exact=False,
     )
     return result.count > 0
+
+
+def file_passages(
+    file_name: str, chunk_indices: List[int], complete_limit: int = 0,
+) -> tuple[List[Dict[str, Any]], bool]:
+    """Read a short file in full or fetch specific passages by their stable IDs."""
+    from qdrant_client.models import Filter, FieldCondition, MatchValue
+
+    client = _get_client()
+    complete = False
+    records = []
+    if complete_limit:
+        records, offset = client.scroll(
+            collection_name=COLLECTION,
+            scroll_filter=Filter(must=[FieldCondition(key="file_name", match=MatchValue(value=file_name))]),
+            limit=complete_limit + 1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        complete = offset is None and len(records) <= complete_limit
+    if not complete:
+        records = client.retrieve(
+            collection_name=COLLECTION,
+            ids=[_chunk_id(file_name, index) for index in sorted(set(chunk_indices)) if index >= 0],
+            with_payload=True,
+            with_vectors=False,
+        ) if chunk_indices else []
+    chunks = [record.payload for record in records if record.payload and record.payload.get("file_name") == file_name]
+    return sorted(chunks, key=lambda row: row["chunk_index"]), complete
 
 
 def list_files() -> List[str]:
@@ -359,6 +389,7 @@ def hybrid_search(
     top_k: int = 5,
     category_filter: Optional[str] = None,
     vector_weight: float = 0.7,
+    file_filter: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Hybrid search: combines vector similarity + full-text keyword search.
@@ -376,12 +407,15 @@ def hybrid_search(
     client = _get_client()
     fetch_k = top_k * 3   # fetch more candidates for re-ranking
 
-    base_filter = None
+    conditions = []
     if category_filter:
         # One category, or any of several (e.g. the equipment and products catalogs).
         match = (MatchAny(any=list(category_filter)) if isinstance(category_filter, (list, tuple, set))
                  else MatchValue(value=category_filter))
-        base_filter = Filter(must=[FieldCondition(key="category", match=match)])
+        conditions.append(FieldCondition(key="category", match=match))
+    if file_filter:
+        conditions.append(FieldCondition(key="file_name", match=MatchAny(any=list(file_filter))))
+    base_filter = Filter(must=conditions) if conditions else None
 
     # ── 1. Vector search ──────────────────────────────────────────────────────
     vector_hits = client.query_points(
@@ -394,7 +428,12 @@ def hybrid_search(
 
     # ── 2. Full-text keyword search ───────────────────────────────────────────
     # Build OR filter for significant query tokens
-    tokens = [t.strip() for t in query.split() if len(t.strip()) >= 2][:8]
+    stopwords = {"the", "of", "in", "and", "for", "to", "is", "a", "an",
+                 "در", "از", "به", "برای", "که", "است", "را", "این", "چقدر", "چیست"}
+    tokens = list(dict.fromkeys(
+        token for token in re.findall(r"[\w-]+", query.lower())
+        if len(token) >= 2 and token not in stopwords
+    ))[:12]
     keyword_hits = []
     if tokens:
         try:
@@ -402,10 +441,8 @@ def hybrid_search(
                 FieldCondition(key="content", match=MatchText(text=tok))
                 for tok in tokens
             ]
-            kw_filter = Filter(
-                should=keyword_filter_conditions,
-                minimum_should_match=1,
-            )
+            # A should-only filter already requires at least one match.
+            kw_filter = Filter(should=keyword_filter_conditions)
             if base_filter:
                 kw_filter = Filter(must=[base_filter, kw_filter])
 
@@ -439,6 +476,8 @@ def hybrid_search(
             payloads[hit.id] = hit.payload
         rank_details.setdefault(hit.id, {})["keyword_rank"] = rank + 1
         rank_details[hit.id]["keyword_score"] = round(float(hit.score or 0), 4)
+        # Filtered query_points uses the same dense embedding and distance.
+        rank_details[hit.id].setdefault("vector_score", round(float(hit.score or 0), 4))
 
     # Sort by combined RRF score
     ranked = sorted(scores.items(), key=lambda x: x[1], reverse=True)[:top_k]

@@ -58,7 +58,6 @@ class TestLocalSearch:
             ],
         )
         local_search_service._bm25_cache = None
-        local_search_service._bm25_store_len = 0
 
         results = local_search_service.local_search_knowledge_base("JFTOT-230", top_k=3)
 

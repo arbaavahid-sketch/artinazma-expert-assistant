@@ -617,7 +617,9 @@ def translate_query_for_search(text: str) -> str:
             "content": (
                 "Translate the user's laboratory/petroleum-industry technical question "
                 "to concise English keywords suitable for document search. Keep standard "
-                "codes (ASTM, ISO...), units and technical terms exact. Output ONLY the "
+                "codes (ASTM, ISO...), units, model numbers and technical terms exact. "
+                "Preserve every distinct requested parameter, specification, and part "
+                "of a multi-part question. Output ONLY the "
                 "English translation, nothing else."
             ),
         },
@@ -629,7 +631,7 @@ def translate_query_for_search(text: str) -> str:
         # پیش‌فرض همان MODEL است (بدون تغییرِ رفتار مگر اینکه env تنظیم شود).
         _translate_model = TRANSLATE_MODEL or MODEL
         result = _chat_via_requests(messages=messages, model=_translate_model, temperature=0.0)
-        return (result or "").strip()[:300]
+        return (result or "").strip()[:1200]
     except Exception as e:  # noqa: BLE001
         logger.warning("query translation for search failed: %s", e)
         return ""

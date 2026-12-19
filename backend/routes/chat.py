@@ -25,7 +25,6 @@ from utils.chat_utils import (
     _TECHNICAL_INTENTS,
     vector_relevance,
     is_specific_product_or_model_question,
-    context_has_exact_model_match,
     is_artinazma_related_question,
     is_followup_transform_request,
 )
@@ -40,6 +39,10 @@ from astm_link_service import (
 )
 from local_search_service import local_search_knowledge_base, build_local_answer
 from knowledge_service import search_knowledge_base
+from knowledge_retrieval import (
+    expand_knowledge_context, is_answer_source, requested_document_identifiers,
+    select_model_passages, select_named_document_passages, select_seed_passages,
+)
 from site_resource_service import find_artinazma_resources
 from catalog_retrieval import CATALOG_INSTRUCTIONS, find_catalog_docs, is_device_request, merge_catalog_docs
 from edition_years import strip_unsupported_editions
@@ -155,6 +158,14 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     attachment_context = _attachment_context(body) if _is_document_request(body.message) or is_transform_followup else ""
     conversational = _is_conversational(body.message)
     skip_retrieval = conversational or is_transform_followup or bool(attachment_context)
+    requested_documents = requested_document_identifiers(body.message)
+    internal_only = bool(requested_documents or re.search(
+        r"(?:فقط|صرفاً|صرفا)\s+(?:از|بر\s*اساس|طبق)\s+(?:بانک|پایگاه) دانش|"
+        r"only (?:from|using) (?:the |our )?(?:internal )?knowledge base",
+        body.message, re.I,
+    ))
+    if requested_documents:
+        allow_company_reference = False
     _timings: dict = {}
     _pipeline_t0 = _time.perf_counter()
 
@@ -165,7 +176,6 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     _translate_future = None
     if (
         not skip_retrieval
-        and not (specific_model_question and not has_astm_code)
         and detect_user_language(body.message) == "fa"
     ):
         _translate_future = _bg_executor.submit(translate_query_for_search, body.message)
@@ -180,10 +190,14 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     elif attachment_context:
         question_intent, question_intent_label = "document_followup", "پرسش درباره سند"
     with _stage(_timings, "local_search"):
-        local_docs = [] if skip_retrieval else local_search_knowledge_base(body.message, top_k=12)
+        local_docs = [] if skip_retrieval else [
+            d for d in local_search_knowledge_base(body.message, top_k=20 if specific_model_question else 12)
+            if is_answer_source(d)
+        ]
 
     best_score = 0.0
     related_docs: list = []
+    all_candidates = list(local_docs)
     search_mode = "unknown"
 
     # ── استخراج عنوان + لینک رسمی استاندارد ASTM ──
@@ -227,6 +241,20 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     _vector_best = 0.0
     _q_en = None
 
+    def _relevant_sorted(docs: list) -> list:
+        hits = [d for d in docs if is_answer_source(d) and vector_relevance(d) >= _VECTOR_RELEVANT_THRESHOLD]
+        return sorted(hits, key=vector_relevance, reverse=True)
+
+    def _translated_query():
+        if _translate_future is None:
+            return None
+        try:
+            with _stage(_timings, "translate_query"):
+                return _translate_future.result()
+        except Exception as exc:
+            logger.warning("Query translation failed: %s", exc)
+            return None
+
     # سؤال دارای کد ASTM هم از مسیر بازیابیِ ترکیبی می‌گذرد تا از متنِ کاملِ استانداردهای
     # آپلودشده در بانک دانش (Qdrant) استفاده کند، نه فقط عنوانِ یک‌خطیِ دیکشنری. لنگرِ
     # عنوانِ معتبر (_astm_inject) و خاموش‌بودنِ وب برای کدهای شناخته‌شده دست‌نخورده می‌ماند،
@@ -235,26 +263,37 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     if skip_retrieval:
         search_mode = "document_followup" if attachment_context else "conversation" if conversational else "followup_transform"
     elif specific_model_question and not has_astm_code:
-        exact_local_match = context_has_exact_model_match(body.message, local_docs)
-        if (
-            exact_local_match
-            and local_docs
-            and _local_best >= _MODEL_LOCAL_SCORE_THRESHOLD
-        ):
-            related_docs = local_docs[:8]
-            search_mode = "local_exact_model"
+        exact_local = select_model_passages(
+            body.message,
+            [d for d in local_docs if float(d.get("score", 0) or 0) >= _MODEL_LOCAL_SCORE_THRESHOLD],
+            limit=12,
+        )
+        _q_en = _translated_query()
+        exact_vector = []
+        if _q_en or not exact_local:
+            try:
+                with _stage(_timings, "vector_model"):
+                    hits = _relevant_sorted(search_knowledge_base(_q_en or body.message, top_k=16))
+                exact_vector = select_model_passages(body.message, hits, limit=12)
+                all_candidates.extend(hits)
+            except Exception as exc:
+                logger.warning("Exact-model vector search failed: %s", exc)
+        related_docs = select_model_passages(
+            body.message, exact_local[:4] + exact_vector[:4] + exact_local[4:] + exact_vector[4:],
+        )
+        _local_best = max((float(d.get("score", 0) or 0) for d in exact_local), default=0.0)
+        _vector_best = max((vector_relevance(d) for d in exact_vector), default=0.0)
+        if related_docs:
+            search_mode = "local_exact_model" if exact_local else "vector_exact_model"
+            if exact_vector and exact_local:
+                search_mode += "+xling" if _q_en else "+vector"
         else:
-            related_docs = []
             search_mode = "no_exact_model_context"
     else:
         # ── بازیابی ترکیبی (hybrid: کلیدواژه‌ای + معنایی) ──
         # جست‌وجوی کلیدواژه‌ای فقط هم‌زبان را خوب پیدا می‌کند؛ بیشترِ اسناد انگلیسی‌اند
         # و سؤال‌ها فارسی. جست‌وجوی معنایی (embedding) بین‌زبانی است، پس همیشه هر دو
         # اجرا و ادغام می‌شوند تا سندِ انگلیسیِ مرتبط پشتِ تطبیقِ کلیدواژه‌ایِ فارسی نماند.
-        def _relevant_sorted(docs: list) -> list:
-            hits = [d for d in docs if vector_relevance(d) >= _VECTOR_RELEVANT_THRESHOLD]
-            return sorted((d for d in hits if not str(d.get("category", "")).lower().startswith("00 knowledge governance")), key=vector_relevance, reverse=True)
-
         try:
             with _stage(_timings, "vector_direct"):
                 _direct_hits = _relevant_sorted(search_knowledge_base(body.message, top_k=10))
@@ -271,8 +310,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         if _translate_future is not None:
             # ترجمه از قبل (موازی) شروع شده؛ اینجا فقط منتظرِ اتمامش می‌مانیم —
             # که معمولاً تا این نقطه تمام یا نزدیک‌به‌تمام است.
-            with _stage(_timings, "translate_query"):
-                _q_en = _translate_future.result()
+            _q_en = _translated_query()
             if _q_en:
                 try:
                     with _stage(_timings, "vector_xling"):
@@ -283,10 +321,8 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         _vector_best = max(
             (vector_relevance(d) for d in _direct_hits + _xling_hits), default=0.0
         )
-        _local_hits = [d for d in local_docs[:8] if float(d.get("score", 0) or 0) >= _LOCAL_SCORE_THRESHOLD and not str(d.get("category", "")).lower().startswith("00 knowledge governance")][:5]
-
-        def _doc_key(d: dict):
-            return (d.get("file_name", ""), (d.get("content", "") or "")[:80])
+        all_candidates.extend(_direct_hits + _xling_hits)
+        _local_hits = [d for d in local_docs[:8] if float(d.get("score", 0) or 0) >= _LOCAL_SCORE_THRESHOLD][:5]
 
         # ادغام با جای‌گذاری تضمین‌شده: اگر کلیدواژه‌ای قوی است اول همان، بعد ۲ جای
         # رزرو برای نتایج بین‌زبانی (که هدف اصلی‌اند و به‌سختی به‌دست می‌آیند)، بعد
@@ -299,15 +335,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
             + (_local_hits if _kw_first else _direct_hits)
             + _xling_hits[2:]
         )
-        _seen: set = set()
-        related_docs = []
-        for d in _order:
-            k = _doc_key(d)
-            if k in _seen:
-                continue
-            _seen.add(k)
-            related_docs.append(d)
-        related_docs = related_docs[:8]
+        related_docs = select_seed_passages(_order)
 
         _has_vector = bool(_direct_hits or _xling_hits)
         if _local_hits and _has_vector:
@@ -318,6 +346,10 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
             search_mode = "local_fast"
         else:
             search_mode = "no_internal_match"
+
+    if requested_documents and not skip_retrieval:
+        related_docs = select_named_document_passages(requested_documents, all_candidates)
+        search_mode = "named_document" if related_docs else "named_document_not_found"
 
     if related_docs:
         try:
@@ -332,7 +364,10 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         and _vector_best < _VECTOR_RELEVANT_THRESHOLD
     )
 
-    if question_intent in _TECHNICAL_INTENTS and related_docs and _context_is_weak:
+    if (
+        question_intent in _TECHNICAL_INTENTS and related_docs and _context_is_weak
+        and not search_mode.startswith(("local_exact_model", "vector_exact_model", "named_document"))
+    ):
         related_docs = []
         best_score = 0.0
         search_mode = f"{search_mode}+ignored_weak_internal_context"
@@ -346,6 +381,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     if (
         is_device_request(body.message)
         and not skip_retrieval
+        and not requested_documents
         and not (specific_model_question and not has_astm_code)
     ):
         with _stage(_timings, "catalog_search"):
@@ -354,12 +390,19 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
             related_docs = merge_catalog_docs(related_docs, _catalog_docs)
             search_mode = f"{search_mode}+catalog"
 
+    if related_docs and not skip_retrieval:
+        previous_count = len(related_docs)
+        with _stage(_timings, "document_context"):
+            related_docs = expand_knowledge_context(body.message, related_docs, _q_en)
+        if len(related_docs) > previous_count:
+            search_mode += "+document_context"
+
     # ── Site resource lookup ──
     resource_links: list = []
     resource_images: list = []
     artinazma_context = _astm_inject
 
-    if not skip_retrieval and (allow_company_reference or specific_model_question or is_device_request(body.message) or re.search(r"کرومات[کك]|chromatec", body.message, re.I)):
+    if not skip_retrieval and not internal_only and (allow_company_reference or specific_model_question or is_device_request(body.message) or re.search(r"کرومات[کك]|chromatec", body.message, re.I)):
         try:
             with _stage(_timings, "site_lookup"):
                 artinazma_resources = find_artinazma_resources(message=body.message, max_results=2)
@@ -401,6 +444,8 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
         allow_web_search = False
     if question_intent in _COMMERCIAL_INTENTS:
         allow_web_search = False
+    if internal_only:
+        allow_web_search = False
     if skip_retrieval:
         allow_web_search = False
         related_docs = []
@@ -411,11 +456,12 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
 
     # ── Build context string ──
     context_parts = []
-    for doc in related_docs:
+    for index, doc in enumerate(related_docs, start=1):
         context_parts.append(
-            f"منبع داخلی:\nعنوان: {doc.get('title', '')}\n"
+            f"منبع داخلی S{index}:\nعنوان: {doc.get('title', '')}\n"
             f"فایل: {doc.get('file_name', '')}\n"
             f"دسته‌بندی: {doc.get('category', '')}\n"
+            f"شماره بخش سند: {doc.get('chunk_index', '')}\n"
             f"امتیاز ارتباط: {doc.get('score', '')}\n"
             f"متن:\n{doc.get('content', '')}"
         )
@@ -477,6 +523,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     _web_eligible = bool(
         _web_signals
         and not skip_retrieval
+        and not internal_only
         and not (_astm_inject or _astm_link_inject)
         and body.response_mode != "brief"
     )
@@ -560,6 +607,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
 Laboratory answer contract:
 - Correctness has priority over style. Before giving a procedure, standard method, reagent preparation, instrument capability, formula, concentration, or safety instruction, check that the method, analyte, matrix, reagent, and standard code match each other.
 - Never substitute one ASTM/ISO/EPA code, reagent, technique, or titrant for another. If a value is version-specific or not certain from context, say it needs verification in the current official method instead of guessing.
+- For a multi-part question, check every requested item across all relevant passages of the identified document(s), including specifications, features, tables and manuals. Answer each item with its evidence when present; identify the source title or citation ID. Only mark an item unconfirmed after checking the available related passages. Do not mix specifications between models or editions.
 - For technical, standard-method, SOP, reagent-preparation, troubleshooting, and QC questions, answer like a senior QC laboratory expert: direct conclusion first, then clear Markdown sections.
 - Prefer this mobile-readable shape when relevant: short practical conclusion, purpose/scope, key concentration/range, required materials, numbered step-by-step procedure, calculation/example, critical ASTM/QC points, safety/storage, common mistakes, and a very short practical summary.
 - Use headings such as "## هدف و دامنه", "## تجهیزات و مواد", "## روش اجرا", "## محاسبه", "## نکات QC و ایمنی", and "## جمع‌بندی کوتاه" when they match the question. Do not create decorative underline headings.
@@ -576,6 +624,11 @@ Laboratory answer contract:
             "- شرایط عددی آزمون مثل دما، زمان، دبی، فشار، حد پذیرش، LOD/LOQ یا rating را فقط وقتی بنویس که در منبع/کانتکست برگشتی آمده باشد.\n"
             "- اگر عدد دقیق لازم است ولی در منبع موجود نیست، به‌جای عددسازی بگو باید آخرین نسخه استاندارد یا دیتاشیت رسمی بررسی شود.\n"
             "- کاربرد، اصل روش، خروجی‌های آزمون و محدودیت‌ها را توضیح بده، اما مشخصات عددی بی‌منبع نساز."
+        )
+    if requested_documents and not skip_retrieval:
+        style_instructions += (
+            "\nUse only the requested document passages for its content. "
+            "If the requested document or a fact is missing, explicitly report that it was not found."
         )
     if attachment_context:
         style_instructions = "فقط درخواست فعلی را بر اساس سند ارسال‌شده انجام بده. در استخراج عین متن، ترتیب و کلمات سند را حفظ کن. هیچ مرحله یا دانش عمومی جایگزین متن سند نکن. اگر موردی یافت نشد صریح بگو."

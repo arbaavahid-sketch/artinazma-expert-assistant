@@ -188,6 +188,8 @@ def create_embedding(text: str) -> Optional[List[float]]:
     (مثلاً درگاهی که مدل embedding ندارد)، به‌جای خطا None برمی‌گرداند تا
     جریان چت متوقف نشود و به جستجوی محلی برگردد.
     """
+    if os.getenv("OPENAI_API_KEY", "").strip() == "test_offline_mode":
+        return None
     try:
         response = client.embeddings.create(model=EMBEDDING_MODEL, input=text)
         return response.data[0].embedding
@@ -792,10 +794,31 @@ def add_file_to_knowledge_base(
     }
 
 
+def get_file_passages(
+    file_name: str, chunk_indices: List[int], complete_limit: int = 0,
+) -> tuple[List[Dict[str, Any]], bool]:
+    """Fetch bounded context from one already identified knowledge file."""
+    import qdrant_service as _qs
+
+    if _qs.is_enabled():
+        try:
+            return _qs.file_passages(file_name, chunk_indices, complete_limit)
+        except Exception as exc:
+            logger.warning("Knowledge file lookup failed for %s: %s", file_name, exc)
+
+    rows = [row for row in load_vector_store() if row.get("file_name") == file_name]
+    complete = bool(complete_limit and len(rows) <= complete_limit)
+    if not complete:
+        wanted = set(chunk_indices)
+        rows = [row for row in rows if row.get("chunk_index") in wanted]
+    return sorted(rows, key=lambda row: row.get("chunk_index", 0)), complete
+
+
 def search_knowledge_base(
     query: str,
     top_k: int = 5,
     category_filter: Optional[str | tuple | list] = None,
+    file_filter: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     import qdrant_service as _qs
 
@@ -807,7 +830,7 @@ def search_knowledge_base(
 
     if _qs.is_enabled():
         try:
-            return _qs.hybrid_search(query, query_embedding, top_k=top_k, category_filter=category_filter)
+            return _qs.hybrid_search(query, query_embedding, top_k=top_k, category_filter=category_filter, file_filter=file_filter)
         except Exception as e:
             # No numpy fallback in Qdrant mode: the on-disk store is the
             # text index (no vectors). Local keyword search still covers this.
@@ -819,6 +842,12 @@ def search_knowledge_base(
 
     if not store:
         return []
+
+    if file_filter:
+        wanted_files = set(file_filter)
+        store = [item for item in store if item.get("file_name") in wanted_files]
+        if not store:
+            return []
 
     if category_filter:
         wanted = ({category_filter} if isinstance(category_filter, str) else set(category_filter))

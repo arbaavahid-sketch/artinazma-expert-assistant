@@ -3,6 +3,7 @@ import math
 import logging
 from typing import List, Dict, Any, Optional
 from knowledge_service import load_vector_store
+from utils.chat_utils import matches_model_identifier
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +38,6 @@ def extract_exact_codes(text: str) -> List[str]:
 # BM25 Index (lazy-built, cached per vector-store snapshot)
 # ---------------------------------------------------------------------------
 _bm25_cache: Optional[Dict] = None
-_bm25_store_len: int = 0
 
 BM25_K1 = 1.5
 BM25_B  = 0.75
@@ -81,10 +81,12 @@ def _build_bm25_index(store: List[Dict[str, Any]]) -> Dict:
 
 
 def _get_bm25_index(store: List[Dict[str, Any]]) -> Dict:
-    global _bm25_cache, _bm25_store_len
-    if _bm25_cache is None or len(store) != _bm25_store_len:
-        _bm25_cache = _build_bm25_index(store)
-        _bm25_store_len = len(store)
+    global _bm25_cache
+    if _bm25_cache is None or _bm25_cache.get("store") is not store:
+        index = _build_bm25_index(store)
+        index["store"] = store
+        _bm25_cache = index
+        return index
     return _bm25_cache
 
 
@@ -162,12 +164,19 @@ def _qdrant_candidate_store(query: str) -> Optional[List[Dict[str, Any]]]:
             _add(_qs.keyword_candidates(codes, limit=40))
         except Exception as exc:
             logger.debug("qdrant candidate keyword lookup failed: %s", exc)
+    if not cands:
+        try:
+            _add(_qs.keyword_candidates(tokenize(query)[:10], limit=40))
+        except Exception as exc:
+            logger.debug("qdrant fallback keyword lookup failed: %s", exc)
 
     return cands
 
 
 def local_search_knowledge_base(query: str, top_k: int = 12) -> List[Dict[str, Any]]:
-    query_tokens = tokenize(query)
+    stopwords = {"the", "of", "in", "and", "for", "to", "is", "an",
+                 "در", "از", "به", "برای", "که", "است", "را", "این", "چقدر", "چیست"}
+    query_tokens = list(dict.fromkeys(token for token in tokenize(query) if token not in stopwords))
     astm_codes   = extract_astm_codes(query)
     exact_codes  = extract_exact_codes(query)
 
@@ -196,22 +205,17 @@ def local_search_knowledge_base(query: str, top_k: int = 12) -> List[Dict[str, A
         category  = item.get("category", "")
 
         searchable_text    = normalize_text(f"{title} {file_name} {category} {content}")
-        searchable_compact = searchable_text.replace(" ", "")
-
-        kw_score = 0
-        for token in query_tokens:
-            if token in searchable_text:
-                kw_score += searchable_text.count(token)
+        kw_score = sum(bm25_index["tf"][i].get(token, 0) for token in query_tokens)
 
         astm_boost = 0
         for code in astm_codes:
-            if code in searchable_compact:
+            if matches_model_identifier(code, searchable_text):
                 astm_boost += 50
 
         exact_code_boost = 0
         matched_exact_codes = []
         for code in exact_codes:
-            if code in searchable_compact:
+            if matches_model_identifier(code, searchable_text):
                 exact_code_boost += 35
                 matched_exact_codes.append(code)
 

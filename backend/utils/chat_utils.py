@@ -173,24 +173,36 @@ def is_specific_product_or_model_question(message: str) -> bool:
     return has_model_like_token
 
 
+def model_identifiers(message: str) -> list[str]:
+    """Prefer model/part identifiers over ordinary brand and technical words."""
+    tokens = re.findall(r"(?<![A-Za-z0-9])[A-Za-z][A-Za-z0-9]*(?:[-_–—][A-Za-z0-9]+)*", message or "")
+    chemical_terms = {"h2s", "co2", "h2o", "cs2", "no2", "so2", "ch4", "o2", "n2", "nh3"}
+    return list(dict.fromkeys(
+        token.lower()
+        for token in tokens
+        if any(c.isdigit() for c in token) and len(token) >= 3
+        and token.lower() not in chemical_terms
+    ))
+
+
+def matches_model_identifier(identifier: str, text: str) -> bool:
+    parts = re.split(r"[-_–—]+|(?<=[A-Za-z])(?=\d)|(?<=\d)(?=[A-Za-z])", identifier)
+    pattern = r"[-_–—\s]*".join(re.escape(part) for part in parts)
+    # A model prefix must not match a longer number or a different suffix.
+    return bool(re.search(rf"(?<![A-Za-z0-9]){pattern}(?![A-Za-z0-9]|[-_–—]\d)", text, re.I))
+
+
 def context_has_exact_model_match(message: str, docs: list) -> bool:
-    model_tokens = re.findall(
-        r"[A-Za-z][A-Za-z0-9\-]{2,}(?:\s+[A-Za-z0-9\-]{2,})?", message or ""
+    identifiers = model_identifiers(message)
+    if not identifiers:
+        identifiers = [
+            token for token in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", message or "")
+            if token.lower() not in _COMMON_TECHNICAL_WORDS
+        ]
+    return any(
+        matches_model_identifier(token, f"{doc.get('title', '')} {doc.get('file_name', '')} {doc.get('content', '')}")
+        for token in identifiers for doc in docs
     )
-    if not model_tokens:
-        return False
-
-    searchable_context = " ".join(
-        f"{doc.get('title', '')} {doc.get('file_name', '')} {doc.get('content', '')}"
-        for doc in docs
-    ).lower()
-
-    for token in model_tokens:
-        clean_token = token.strip().lower()
-        if clean_token and clean_token in searchable_context:
-            return True
-
-    return False
 
 
 def is_artinazma_related_question(message: str) -> bool:
