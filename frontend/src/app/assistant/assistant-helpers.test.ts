@@ -18,6 +18,10 @@ describe("visual request routing", () => {
     "یه عکس از دستگاه کروماتوگرافی برام بساز",
     "Draw a schematic diagram of a GC",
     "Create a picture of a football player", // scope is checked on the server
+    "یک تصویر آموزشی واقع‌گرایانه از بشر شیشه‌ای آزمایشگاهی روی میز سفید بساز. داخل بشر تا نیمه مایع آبی باشد، یک پس‌زمینه سفید ساده، بدون نوشته و عدد و بدون ظرف دیگر.",
+    "یک تصویر از دستگاه GC با پس زمینه سفید میخوام",
+    "یه عکس از GC میخوام، پس زمینه را سفید کن",
+    "به صورت عکس بهم بده و پس زمینه را سفید کن",
   ])("routes a natural visual request: %s", prompt => {
     expect(visualAction(prompt, distillation)).toBe("generate");
   });
@@ -48,5 +52,13 @@ describe("visual request routing", () => {
     expect(visualAction("رنگش رو آبی کن", history)).toBe("edit");
     expect(visualAction("رنگش رو آبی کن", [])).toBeNull();
     expect(visualAction("پس زمینه را سفید کن", [], true)).toBe("edit");
+  });
+
+  it("distinguishes a new image from edits in a conversation containing an image", () => {
+    const history: ChatMessage[] = [{ role: "assistant", content: "تصویر تولید شد", detected_domain: "image-generation", question_id: 3 }];
+    expect(visualAction("یک تصویر از بشر آزمایشگاهی بساز و پس زمینه را سفید کن", history)).toBe("generate");
+    expect(visualAction("یه عکس از GC با پس زمینه سفید میخوام", history)).toBe("generate");
+    expect(visualAction("همین تصویر را ویرایش کن و پس زمینه سفید بساز", history)).toBe("edit");
+    expect(visualAction("رنگ مایع داخل بشر را از آبی به سبز تغییر بده. شکل بشر، سطح مایع و پس زمینه سفید را حفظ کن.", history)).toBe("edit");
   });
 });

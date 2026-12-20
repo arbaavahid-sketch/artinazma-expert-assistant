@@ -91,10 +91,12 @@ type VisualAction = "generate" | "edit";
 
 const visualSubject = /عکس|تصویر|نمودار|دیاگرام|اینفوگرافیک|شماتیک|\b(?:image|picture|photo|diagram|chart|graph|illustration|infographic|schematic)\b/i;
 const visualCreation = /بساز|تولید کن|طراحی کن|ایجاد کن|رسم کن|بکش|آماده کن|می\s*خوا(?:هم|م|ین|ی)|م[یي]خوام|(?:برام|برایم|بهم|به من)\s*(?:بده|بفرست)|\b(?:generate|create|draw|render|make|plot|want|give me|send me)\b/i;
+const explicitCreation = /بساز|تولید کن|طراحی کن|ایجاد کن|رسم کن|بکش|آماده کن|\b(?:generate|create|draw|render|plot|make an?|make me)\b/i;
 const visualConversion = /(?:به\s*(?:صورت|شکل|قالب)|بصورت|بشکل)\s*(?:یک\s+)?(?:عکس|تصویر|png|jpg|jpeg)|(?:عکس|تصویر)\s*(?:بهم|به من|برام|برایم)\s*(?:بده|بفرست)|\b(?:as|into|in the form of)\s+(?:an?\s+)?(?:image|picture|photo|png|jpg)\b/i;
 const visualCorrection = /(?:عکس|تصویر)\s*(?:نیست|نبود)|(?:خود|اصل)\s*(?:عکس|تصویر)\s*(?:رو|را)?\s*(?:بده|بفرست)|\b(?:not an image|not a picture|not a photo|actual image)\b/i;
 const relativeVisual = /همین|همون|همان|قبلی|بالا|این(?:\s|$)|\b(?:this|that|same|previous|above|it)\b/i;
-const visualEdit = /ویرایش(?:ش)?\s+کن|اصلاح کن|تغییر بده|عوض کن|حذف کن|اضافه کن|رنگش|رنگ آن|کوچک(?:تر)? کن|بزرگ(?:تر)? کن|پس زمینه|(?:قرمز|آبی|سفید|سیاه|سبز|زرد|مشکی|روشن|تیره|شفاف)\s*کن|\b(?:edit|modify|change|remove|recolor|resize|crop|replace|make it)\b/i;
+const explicitEdit = /ویرایش(?:ش)?\s+کن|اصلاح کن|تغییر بده|عوض کن|حذف کن|اضافه کن|کوچک(?:تر)? کن|بزرگ(?:تر)? کن|(?:قرمز|آبی|سفید|سیاه|سبز|زرد|مشکی|روشن|تیره|شفاف)\s*کن|\b(?:edit|modify|change|remove|recolor|resize|crop|replace|make it)\b/i;
+const contextualEdit = /رنگش|رنگ آن|پس زمینه/i;
 
 function normalizedVisualText(text: string): string {
   return text.replace(/[يى]/g, "ی").replace(/ك/g, "ک").replace(/\u200c/g, " ").replace(/\s+/g, " ").trim();
@@ -118,9 +120,17 @@ export function visualAction(prompt: string, history: ChatMessage[] = [], hasAtt
   if (informational.test(text) && !visualConversion.test(text) && !visualCorrection.test(text)) return null;
   const capacityQuestion = /تعداد\s+(?:نمودار|تصویر|عکس)|ظرفیت\s+(?:ذخیره|ثبت)|(?:چند|چقدر).{0,55}(?:قابل ذخیره|ذخیره می|ذخیره کرد)|می\s*خوا(?:هم|م)\s+بدونم|چگونه|چطور|چجوری|\b(?:how to|how do I)\b/i;
   if (capacityQuestion.test(text) && !visualConversion.test(text) && !visualCorrection.test(text)) return null;
-  if (visualEdit.test(text) && (visualSubject.test(text) || hasAttachment || previousImage)) return "edit";
+  const hasVisualSubject = visualSubject.test(text);
+  const hasImage = hasAttachment || previousImage;
+  const asksForANewVisual = explicitCreation.test(text) || (visualCreation.test(text) && /^(?:می\s*خوا(?:هم|م)\s+)?(?:یه|یک)\s+(?:عکس|تصویر|نمودار|دیاگرام|اینفوگرافیک)|\b(?:i want|give me) an? (?:image|picture|photo|diagram|chart)\b/i.test(text));
+  if (!hasImage && (visualConversion.test(text) || visualCorrection.test(text))) return "generate";
+  // A new visual can specify a white background or a color. Those descriptions
+  // do not make a creation request an edit, even in a chat with an older image.
+  if (explicitEdit.test(text) && (hasVisualSubject || hasImage)
+    && (!asksForANewVisual || (hasImage && relativeVisual.test(text)))) return "edit";
   if (visualConversion.test(text) || visualCorrection.test(text)) return "generate";
-  if (visualSubject.test(text) && (visualCreation.test(text) || /(?:عکس|تصویر|نمودار|دیاگرام|شماتیک).{0,65}(?:بده|بفرست|نشون بده|نشان بده)(?:[.!؟?]|$)/i.test(text) || /^(?:(?:یه|یک|لطفا|لطفاً)\s+)?(?:عکس|تصویر|نمودار|دیاگرام|اینفوگرافیک)\s+(?:از|برای)\s/i.test(text))) return "generate";
+  if (hasVisualSubject && (visualCreation.test(text) || /(?:عکس|تصویر|نمودار|دیاگرام|شماتیک).{0,65}(?:بده|بفرست|نشون بده|نشان بده)(?:[.!؟?]|$)/i.test(text) || /^(?:(?:یه|یک|لطفا|لطفاً)\s+)?(?:عکس|تصویر|نمودار|دیاگرام|اینفوگرافیک)\s+(?:از|برای)\s/i.test(text))) return "generate";
+  if (hasImage && (contextualEdit.test(text) || explicitEdit.test(text))) return "edit";
   return null;
 }
 
