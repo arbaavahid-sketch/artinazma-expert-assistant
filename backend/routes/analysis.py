@@ -495,6 +495,7 @@ def analyze_image(
 def generate_image(
     request: Request,
     prompt: str = Form(..., min_length=1, max_length=4000),
+    reference: str = Form("", max_length=4000),
     file: Optional[UploadFile] = File(None),
     previous_question_id: Optional[int] = Form(None),
     speed: str = Form("quality"),
@@ -503,7 +504,9 @@ def generate_image(
     import base64
     import io
     from PIL import Image, UnidentifiedImageError
-    from repositories.questions_repo import get_analysis_asset
+    from repositories.questions_repo import get_analysis_asset, get_question_by_id
+    from image_scope_service import image_request_allowed, technical_image_prompt
+    from distillation_visual import render_distillation_schematic, wants_distillation_schematic
 
     customer_id = current_customer["customer_id"]
     prompt = prompt.strip()
@@ -519,6 +522,9 @@ def generate_image(
         source = get_analysis_asset(previous_question_id, customer_id, "image/png")
         if source is None:
             raise HTTPException(404, detail="تصویر قبلی پیدا نشد.")
+        original = get_question_by_id(previous_question_id)
+        if original:
+            reference = f"Previous image request: {original['question'][:1500]}\n{reference}"[:4000]
     if source is not None:
         if len(source) > _MAX_UPLOAD_BYTES:
             raise HTTPException(413, detail="حجم تصویر بیش از ۲۰ مگابایت است.")
@@ -532,20 +538,44 @@ def generate_image(
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
             raise HTTPException(415, detail="فایل تصویر معتبر JPG، PNG یا WebP نیست.")
     start = time.monotonic()
+    is_english = not any("\u0600" <= char <= "\u06ff" for char in prompt)
     try:
-        kwargs = {"model": model, "prompt": prompt, "size": "1024x1024", "quality": "medium", "n": 1}
-        if source is None:
-            output = ai_client.images.generate(**kwargs)
+        allowed = image_request_allowed(prompt, reference, source)
+    except Exception as exc:
+        logger.warning("image scope check failed: %s", type(exc).__name__)
+        raise HTTPException(503, detail=(
+            "Image request verification is temporarily unavailable. Please try again."
+            if is_english else "بررسی موضوع تصویر موقتاً در دسترس نیست. دوباره تلاش کنید."
+        ))
+    if not allowed:
+        raise HTTPException(422, detail=(
+            "Artin creates and edits images related to laboratories, analytical equipment, chemistry, and the oil, gas and petrochemical industries only. Please describe a related visual."
+            if is_english else "آرتین فقط تصاویر مرتبط با آزمایشگاه، تجهیزات تحلیلی، مواد شیمیایی و صنایع نفت، گاز و پتروشیمی را می‌سازد یا ویرایش می‌کند. لطفاً یک تصویر مرتبط با این حوزه‌ها درخواست کنید."
+        ))
+
+    caption = None
+    try:
+        if source is None and wants_distillation_schematic(prompt, reference):
+            data = render_distillation_schematic()
+            model = "local-distillation-schematic"
+            caption = (
+                "ASTM D86 educational schematic. No measured sample data was supplied. To plot a real distillation curve, provide the recovered-volume and temperature values."
+                if is_english else "نمودار شماتیک آموزشی ASTM D86. برای رسم منحنی واقعی نمونه، جدول درصد حجمی بازیافت و دمای تقطیر را ارسال کنید."
+            )
         else:
-            output = ai_client.images.edit(image=("source.png", source, "image/png"), **kwargs)
-        data = base64.b64decode(output.data[0].b64_json, validate=True)
+            kwargs = {"model": model, "prompt": technical_image_prompt(prompt, reference, editing=source is not None), "size": "1024x1024", "quality": "medium", "n": 1}
+            if source is None:
+                output = ai_client.images.generate(**kwargs)
+            else:
+                output = ai_client.images.edit(image=("source.png", source, "image/png"), **kwargs)
+            data = base64.b64decode(output.data[0].b64_json, validate=True)
         with Image.open(io.BytesIO(data)) as img:
             img.verify()
     except Exception as exc:
         logger.warning("image generation failed: %s", type(exc).__name__)
         raise HTTPException(502, detail="سرویس تولید تصویر در دسترس نیست یا درخواست را نپذیرفت. دوباره تلاش کنید.")
     name = f"generated_{uuid.uuid4().hex}.png"
-    answer = "تصویر ویرایش شد." if source is not None else "تصویر تولید شد."
+    answer = caption or ("تصویر ویرایش شد." if source is not None else "تصویر تولید شد.")
     question_id = _persist_analysis(
         question=prompt, answer=answer, domain="image-generation",
         user_id=f"customer_{customer_id}", response_time_ms=int((time.monotonic() - start) * 1000),
@@ -554,7 +584,7 @@ def generate_image(
     )
     if question_id is None:
         raise HTTPException(500, detail="ذخیره تصویر ناموفق بود.")
-    return {"image_url": f"/generated-images/{question_id}", "file_name": name, "question_id": question_id, "model": model}
+    return {"image_url": f"/generated-images/{question_id}", "file_name": name, "question_id": question_id, "model": model, "caption": caption}
 
 
 @router.get("/generated-images/{question_id}", tags=["Analysis"])

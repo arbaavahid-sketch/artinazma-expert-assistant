@@ -87,9 +87,51 @@ export function formatAnalysisUploadError(error: unknown, kind: "file" | "image"
 }
 
 
-export function visualAction(prompt: string): "generate" | "edit" | null {
-  const text = prompt.trim();
-  if (/^(?:ویرایش تصویر|edit image)\s*[:：]|(?:تصویر|عکس).{0,80}(?:ویرایش کن|اصلاح کن|تغییر بده)|^edit (?:this |the )?(?:image|picture|photo)/i.test(text)) return "edit";
-  if (/^(?:ساخت تصویر(?: سریع)?|generate image(?: fast)?)\s*[:：]|(?:تصویر|عکس).{0,80}(?:بساز|تولید کن|طراحی کن|ایجاد کن)|^(?:generate|create|draw) (?:an? |the )?(?:image|illustration|picture)/i.test(text)) return "generate";
+type VisualAction = "generate" | "edit";
+
+const visualSubject = /عکس|تصویر|نمودار|دیاگرام|اینفوگرافیک|شماتیک|\b(?:image|picture|photo|diagram|chart|graph|illustration|infographic|schematic)\b/i;
+const visualCreation = /بساز|تولید کن|طراحی کن|ایجاد کن|رسم کن|بکش|آماده کن|می\s*خوا(?:هم|م|ین|ی)|م[یي]خوام|(?:برام|برایم|بهم|به من)\s*(?:بده|بفرست)|\b(?:generate|create|draw|render|make|plot|want|give me|send me)\b/i;
+const visualConversion = /(?:به\s*(?:صورت|شکل|قالب)|بصورت|بشکل)\s*(?:یک\s+)?(?:عکس|تصویر|png|jpg|jpeg)|(?:عکس|تصویر)\s*(?:بهم|به من|برام|برایم)\s*(?:بده|بفرست)|\b(?:as|into|in the form of)\s+(?:an?\s+)?(?:image|picture|photo|png|jpg)\b/i;
+const visualCorrection = /(?:عکس|تصویر)\s*(?:نیست|نبود)|(?:خود|اصل)\s*(?:عکس|تصویر)\s*(?:رو|را)?\s*(?:بده|بفرست)|\b(?:not an image|not a picture|not a photo|actual image)\b/i;
+const relativeVisual = /همین|همون|همان|قبلی|بالا|این(?:\s|$)|\b(?:this|that|same|previous|above|it)\b/i;
+const visualEdit = /ویرایش(?:ش)?\s+کن|اصلاح کن|تغییر بده|عوض کن|حذف کن|اضافه کن|رنگش|رنگ آن|کوچک(?:تر)? کن|بزرگ(?:تر)? کن|پس زمینه|(?:قرمز|آبی|سفید|سیاه|سبز|زرد|مشکی|روشن|تیره|شفاف)\s*کن|\b(?:edit|modify|change|remove|recolor|resize|crop|replace|make it)\b/i;
+
+function normalizedVisualText(text: string): string {
+  return text.replace(/[يى]/g, "ی").replace(/ك/g, "ک").replace(/\u200c/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function isVisualFollowup(text: string): boolean {
+  return visualConversion.test(text) || visualCorrection.test(text) || relativeVisual.test(text);
+}
+
+export function visualAction(prompt: string, history: ChatMessage[] = [], hasAttachment = false): VisualAction | null {
+  const text = normalizedVisualText(prompt);
+  if (/^(?:ویرایش تصویر|edit image)\s*[:：]/i.test(text)) return "edit";
+  if (/^(?:ساخت تصویر(?: سریع)?|generate image(?: fast)?)\s*[:：]/i.test(text)) return "generate";
+
+  const lastAssistant = [...history].reverse().find(message => message.role === "assistant");
+  const previousImage = lastAssistant?.detected_domain === "image-generation" && !!lastAssistant.question_id;
+
+  // Describing or analyzing an existing picture is a separate tool. Similarly,
+  // a factual question about a graph or catalog photo must stay in normal chat.
+  const informational = /(?:تحلیل|توضیح|تفسیر|مشخصات|اطلاعات|لینک|تعداد|معنی|راهنمایی)\s*(?:را|رو)?\s*(?:کن|بده|می\s*خوام)|(?:از اینترنت|عکس واقعی|عکس کاتالوگ)|\b(?:explain|interpret|analy[sz]e|how many|find a photo|real photo)\b/i;
+  if (informational.test(text) && !visualConversion.test(text) && !visualCorrection.test(text)) return null;
+  const capacityQuestion = /تعداد\s+(?:نمودار|تصویر|عکس)|ظرفیت\s+(?:ذخیره|ثبت)|(?:چند|چقدر).{0,55}(?:قابل ذخیره|ذخیره می|ذخیره کرد)|می\s*خوا(?:هم|م)\s+بدونم|چگونه|چطور|چجوری|\b(?:how to|how do I)\b/i;
+  if (capacityQuestion.test(text) && !visualConversion.test(text) && !visualCorrection.test(text)) return null;
+  if (visualEdit.test(text) && (visualSubject.test(text) || hasAttachment || previousImage)) return "edit";
+  if (visualConversion.test(text) || visualCorrection.test(text)) return "generate";
+  if (visualSubject.test(text) && (visualCreation.test(text) || /(?:عکس|تصویر|نمودار|دیاگرام|شماتیک).{0,65}(?:بده|بفرست|نشون بده|نشان بده)(?:[.!؟?]|$)/i.test(text) || /^(?:(?:یه|یک|لطفا|لطفاً)\s+)?(?:عکس|تصویر|نمودار|دیاگرام|اینفوگرافیک)\s+(?:از|برای)\s/i.test(text))) return "generate";
   return null;
+}
+
+export function visualReference(prompt: string, history: ChatMessage[]): string {
+  if (!isVisualFollowup(normalizedVisualText(prompt))) return "";
+  const recent = history.slice(-10);
+  // A correction such as «به صورت عکس بهم بده» needs the original subject,
+  // not just the previous correction or the code the text model returned.
+  const topic = [...recent].reverse().find(message => message.role === "user" && !isVisualFollowup(normalizedVisualText(message.content)));
+  const lastAssistant = [...recent].reverse().find(message => message.role === "assistant");
+  const explanation = lastAssistant?.content.replace(/```[\s\S]*?```/g, "").replace(/<svg\b[\s\S]*?<\/svg>/gi, "").trim();
+  return [topic?.content && `Previous user request: ${topic.content.slice(0, 1800)}`, explanation && `Previous answer: ${explanation.slice(0, 1800)}`]
+    .filter(Boolean).join("\n\n");
 }

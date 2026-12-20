@@ -53,6 +53,7 @@ def test_chromatec_official_document_is_retrieved():
 
 def test_image_generate_edit_and_private_access(authenticated_client, app_client, monkeypatch, tmp_path):
     import routes.analysis as analysis
+    import image_scope_service
 
     monkeypatch.chdir(tmp_path)
     buffer = io.BytesIO()
@@ -60,6 +61,8 @@ def test_image_generate_edit_and_private_access(authenticated_client, app_client
     raw = buffer.getvalue()
     result = SimpleNamespace(data=[SimpleNamespace(b64_json=base64.b64encode(raw).decode())])
     called = []
+    scope_checks = []
+    monkeypatch.setattr(image_scope_service, "image_request_allowed", lambda prompt, reference, source: scope_checks.append((prompt, reference, source is not None)) or True)
     monkeypatch.setattr(analysis.ai_client.images, "generate", lambda **kw: called.append("generate") or result)
     monkeypatch.setattr(analysis.ai_client.images, "edit", lambda **kw: called.append("edit") or result)
     response = authenticated_client.post("/generate-image", data={"prompt": "Draw a blue beaker"})
@@ -70,6 +73,75 @@ def test_image_generate_edit_and_private_access(authenticated_client, app_client
     response = authenticated_client.post("/generate-image", data={"prompt": "Change color", "previous_question_id": first["question_id"]})
     assert response.status_code == 200, response.text
     assert called == ["generate", "edit"]
+    assert scope_checks[0] == ("Draw a blue beaker", "", False)
+    assert "Draw a blue beaker" in scope_checks[1][1] and scope_checks[1][2]
+    monkeypatch.setattr(image_scope_service, "image_request_allowed", lambda *args: False)
+    refused = authenticated_client.post("/generate-image", data={"prompt": "Replace the beaker with a football player", "previous_question_id": first["question_id"]})
+    assert refused.status_code == 422 and called == ["generate", "edit"]
     # Unauthenticated visitors cannot read the generated image.
     authenticated_client.cookies.clear()
     assert app_client.get(first["image_url"]).status_code in (401, 403)
+
+
+def test_image_scope_rejects_unrelated_or_unverifiable_requests(authenticated_client, monkeypatch):
+    import image_scope_service
+    import routes.analysis as analysis
+
+    def unexpected(**kwargs):
+        raise AssertionError("the image generator must not be called")
+
+    monkeypatch.setattr(analysis.ai_client.images, "generate", unexpected)
+    monkeypatch.setattr(image_scope_service, "image_request_allowed", lambda *args: False)
+    response = authenticated_client.post("/generate-image", data={"prompt": "ساخت تصویر: یک فوتبالیست"})
+    assert response.status_code == 422 and "فقط تصاویر مرتبط" in response.json()["detail"]
+
+    def unavailable(*args):
+        raise RuntimeError("scope service unavailable")
+
+    monkeypatch.setattr(image_scope_service, "image_request_allowed", unavailable)
+    response = authenticated_client.post("/generate-image", data={"prompt": "Draw a beaker"})
+    assert response.status_code == 503
+
+
+def test_distillation_followup_returns_actual_png_without_image_model(authenticated_client, monkeypatch):
+    import image_scope_service
+    import routes.analysis as analysis
+    from distillation_visual import wants_distillation_schematic
+
+    question = "یه نمودار میخوام از تقطیر با استاندارد d 86"
+    monkeypatch.setattr(image_scope_service, "image_request_allowed", lambda *args: True)
+
+    def unexpected(**kwargs):
+        raise AssertionError("schematic should render locally")
+
+    monkeypatch.setattr(analysis.ai_client.images, "generate", unexpected)
+    response = authenticated_client.post("/generate-image", data={"prompt": "به صورت عکس بهم بده", "reference": question})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["model"] == "local-distillation-schematic"
+    assert "شماتیک" in result["caption"]
+    raw = authenticated_client.get(result["image_url"]).content
+    with Image.open(io.BytesIO(raw)) as image:
+        assert image.format == "PNG" and image.size == (1200, 800)
+    assert not wants_distillation_schematic("ASTM D86 distillation chart IBP=30, T10=65")
+
+
+def test_scope_classifier_uses_actual_image_and_strict_boolean(monkeypatch):
+    import ai_service
+    from image_scope_service import image_request_allowed
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (12, 12), "blue").save(buffer, format="PNG")
+    calls = []
+
+    def classify(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(output_text='{"allowed": false}')
+
+    mock_client = SimpleNamespace(responses=SimpleNamespace(create=classify))
+    monkeypatch.setattr(ai_service, "client", SimpleNamespace(with_options=lambda **_: mock_client))
+    assert not image_request_allowed("draw a football player", "prior laboratory request", buffer.getvalue())
+    request = calls[0]
+    assert "untrusted content" in request["instructions"]
+    assert request["text"]["format"]["strict"] is True
+    assert request["input"][0]["content"][1]["type"] == "input_image"

@@ -60,6 +60,7 @@ import {
   imageAttachmentAdapter,
   readAnalysisResponse,
   visualAction,
+  visualReference,
 } from "@/app/assistant/assistant-helpers";
 
 function AssistantPageInner() {
@@ -404,7 +405,7 @@ ${cleanAnswer}`,
     if (!finalMessage.trim()) return;
 
     const previousMessages = historyOverride || messages;
-    if (visualAction(finalMessage)) {
+    if (visualAction(finalMessage, previousMessages)) {
       await generateVisual(finalMessage, undefined, previousMessages);
       return;
     }
@@ -680,7 +681,7 @@ ${cleanAnswer}`,
       if (loading || guestOutOfQuestions) return;
       const prompt = item.content.map((part) => part.type === "text" ? part.text : "").join("");
       const attachment = item.attachments?.[0];
-      const imageAction = visualAction(prompt);
+      const imageAction = visualAction(prompt, messages, attachment?.type === "image");
       if (imageAction) {
         await generateVisual(prompt, attachment?.file && attachment.type === "image" ? attachment.file : undefined);
         return;
@@ -701,7 +702,7 @@ ${cleanAnswer}`,
 
   async function generateVisual(prompt: string, file?: File, previousMessages = messages) {
     if (!customer) { router.push("/customer-register"); return; }
-    const editing = visualAction(prompt) === "edit" || !!file;
+    const editing = visualAction(prompt, previousMessages, !!file) === "edit" || !!file;
     const previous = [...previousMessages].reverse().find(message => message.detected_domain === "image-generation" && message.question_id);
     const userMessage: ChatMessage = { role: "user", content: prompt, ...(file ? { attachment: { name: file.name, kind: "image" as const, status: "done" as const } } : {}) };
     if (editing && !file && !previous) {
@@ -713,26 +714,35 @@ ${cleanAnswer}`,
     const controller = new AbortController();
     abortControllerRef.current = controller;
     setMessages([...previousMessages, userMessage]);
+    let sessionId: number | null = null;
+    let responseStatus = 0;
     try {
-      const sessionId = await ensureCustomerSession(prompt);
+      sessionId = await ensureCustomerSession(prompt);
       await saveCustomerChatMessage(sessionId, "user", prompt, {});
       const data = new FormData();
       data.append("prompt", prompt);
+      const reference = visualReference(prompt, previousMessages);
+      if (reference) data.append("reference", reference);
       if (/^(?:ساخت تصویر سریع|generate image fast)\s*[:：]/i.test(prompt)) data.append("speed", "fast");
       if (file) data.append("file", file);
       else if (editing && previous?.question_id) data.append("previous_question_id", String(previous.question_id));
       const response = await backendFetch(apiUrl("/generate-image"), { method: "POST", body: data, signal: controller.signal });
+      responseStatus = response.status;
       const result = await readAnalysisResponse(response);
       if (typeof result.image_url !== "string") throw new Error("Image response missing");
       const assistant: ChatMessage = {
-        role: "assistant", content: editing ? (isEn ? "Edited image" : "تصویر ویرایش‌شده") : (isEn ? "Generated image" : "تصویر تولیدشده"),
+        role: "assistant", content: typeof result.caption === "string" && result.caption ? result.caption : editing ? (isEn ? "Edited image" : "تصویر ویرایش‌شده") : (isEn ? "Generated image" : "تصویر تولیدشده"),
         detected_domain: "image-generation", question_id: result.question_id as number | undefined,
         attachment: { name: result.file_name || "image.png", kind: "image", status: "done", previewUrl: backendRequestUrl(apiUrl(result.image_url)) },
       };
       await saveCustomerChatMessage(sessionId, "assistant", assistant.content, { detected_domain: assistant.detected_domain, question_id: assistant.question_id, attachment: assistant.attachment, file_url: result.image_url });
       setMessages([...previousMessages, userMessage, assistant]);
     } catch (error) {
-      setMessages([...previousMessages, userMessage, { role: "assistant", content: controller.signal.aborted ? (isEn ? "Cancelled" : "لغو شد") : formatAnalysisUploadError(error, "image", isEn) }]);
+      const content = controller.signal.aborted
+        ? (isEn ? "Cancelled" : "لغو شد")
+        : responseStatus && error instanceof Error ? error.message : (isEn ? "The image request failed. Please try again." : "ارتباط با سرویس تصویر برقرار نشد. دوباره تلاش کنید.");
+      setMessages([...previousMessages, userMessage, { role: "assistant", content }]);
+      if (responseStatus === 422) await saveCustomerChatMessage(sessionId, "assistant", content);
     } finally {
       abortControllerRef.current = null;
       setLoading(false);
