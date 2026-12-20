@@ -155,6 +155,27 @@ def question_detail(question_id: int, _=Depends(require_admin)):
     return question
 
 
+@router.get("/questions/{question_id}/generated-image", tags=["Admin"])
+def question_generated_image(question_id: int, _=Depends(require_admin)):
+    """Let expert reviewers inspect the original generated image for a question."""
+    from repositories.questions_repo import get_analysis_asset
+
+    question = get_question_by_id(question_id)
+    if not question or question.get("detected_domain") != "image-generation":
+        raise HTTPException(404, detail="تصویر تولیدشده پیدا نشد.")
+    customer_id = (question.get("metadata") or {}).get("customer_id")
+    if not customer_id:
+        raise HTTPException(404, detail="تصویر تولیدشده پیدا نشد.")
+    data = get_analysis_asset(question_id, customer_id, "image/png")
+    if data is None:
+        raise HTTPException(404, detail="تصویر تولیدشده پیدا نشد.")
+    return Response(data, media_type="image/png", headers={
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": f'inline; filename="artin-question-{question_id}.png"',
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
 @router.post("/questions/{question_id}/add-to-knowledge")
 def question_add_to_knowledge(question_id: int, _=Depends(require_admin)):
     question = get_question_by_id(question_id)

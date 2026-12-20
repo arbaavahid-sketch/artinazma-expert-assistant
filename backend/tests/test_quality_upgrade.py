@@ -51,7 +51,7 @@ def test_chromatec_official_document_is_retrieved():
     assert result["links"][0]["url"].endswith(".pdf")
 
 
-def test_image_generate_edit_and_private_access(authenticated_client, app_client, monkeypatch, tmp_path):
+def test_image_generate_edit_and_private_access(authenticated_client, app_client, admin_headers, monkeypatch, tmp_path):
     import routes.analysis as analysis
     import image_scope_service
 
@@ -70,6 +70,13 @@ def test_image_generate_edit_and_private_access(authenticated_client, app_client
     first = response.json()
     image = authenticated_client.get(first["image_url"])
     assert image.status_code == 200 and image.content == raw
+    admin_image_url = f"/questions/{first['question_id']}/generated-image"
+    # A signed-in customer still cannot use the admin review endpoint.
+    assert authenticated_client.get(admin_image_url).status_code == 401
+    admin_image = authenticated_client.get(admin_image_url, headers=admin_headers)
+    assert admin_image.status_code == 200 and admin_image.content == raw
+    assert admin_image.headers["content-type"] == "image/png"
+    assert "no-store" in admin_image.headers["cache-control"]
     response = authenticated_client.post("/generate-image", data={"prompt": "Change color", "previous_question_id": first["question_id"]})
     assert response.status_code == 200, response.text
     assert called == ["generate", "edit"]
@@ -81,6 +88,10 @@ def test_image_generate_edit_and_private_access(authenticated_client, app_client
     # Unauthenticated visitors cannot read the generated image.
     authenticated_client.cookies.clear()
     assert app_client.get(first["image_url"]).status_code in (401, 403)
+    assert app_client.get(admin_image_url).status_code == 401
+    # Reviewers can see the existing image without impersonating its customer.
+    assert app_client.get(admin_image_url, headers=admin_headers).content == raw
+    assert app_client.get("/questions/999999999/generated-image", headers=admin_headers).status_code == 404
 
 
 def test_image_scope_rejects_unrelated_or_unverifiable_requests(authenticated_client, monkeypatch):

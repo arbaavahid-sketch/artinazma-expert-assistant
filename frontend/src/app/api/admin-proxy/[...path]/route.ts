@@ -58,6 +58,7 @@ async function proxy(
       method: request.method,
       headers,
       body,
+      cache: "no-store",
     });
 
     const resContentType = res.headers.get("content-type") || "";
@@ -66,15 +67,18 @@ async function proxy(
     if (
       resContentType.includes("text/csv") ||
       resContentType.includes("octet-stream") ||
-      resContentType.includes("application/")
+      resContentType.includes("application/") ||
+      resContentType.startsWith("image/png")
     ) {
-      const blob = await res.blob();
-      return new NextResponse(blob, {
+      const bytes = await res.arrayBuffer();
+      return new NextResponse(bytes, {
         status: res.status,
         headers: {
           "Content-Type": resContentType,
           "Content-Disposition":
             res.headers.get("content-disposition") || "",
+          "Cache-Control": "private, no-store",
+          "X-Content-Type-Options": "nosniff",
         },
       });
     }
