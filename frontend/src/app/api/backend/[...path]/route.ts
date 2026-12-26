@@ -70,7 +70,7 @@ async function proxy(
     }
     if (isStandardGoogleCallback && res.status === 303) {
       const location = res.headers.get("location") || "";
-      if (!/^\/standard-download-account\?status=(connected|failed)$/.test(location)) {
+      if (!/^\/standard-download-account\?status=(connected|failed)(?:&edition=[A-Za-z0-9%_-]+)?$/.test(location)) {
         return NextResponse.json({ detail: "Invalid Google account callback." }, { status: 502 });
       }
       responseHeaders.set("location", location);

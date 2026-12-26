@@ -22,6 +22,7 @@ import re
 import threading
 from datetime import date
 from pathlib import Path
+from urllib.parse import urlencode
 
 import requests
 
@@ -277,6 +278,32 @@ def is_direct_astm_source_request(message: str) -> bool:
     )
 
 
+def _grant_astm_download(file_id: str, email: str, expires_on: str | None, checksum: str | None) -> str:
+    from standard_customer_access import grant_standard_viewer
+
+    if grant_standard_viewer(file_id, email, expires_on, **({"expected_md5": checksum} if checksum else {})):
+        return f"https://drive.google.com/uc?export=download&id={file_id}"
+    return ""
+
+
+def customer_astm_download(designation: str, customer_id: int) -> dict[str, str] | None:
+    from standard_customer_access import verified_google_email
+
+    code = designation.partition("-")[0]
+    entries = _approved_downloads()
+    files = _approved_astm_files(code, designation, {designation: entries.get(designation)})
+    if not files:
+        return None
+    _, file_id, expires_on, checksum = files[0]
+    email = verified_google_email(customer_id)
+    if not email:
+        return {"error": "google_account_unverified"}
+    url = _grant_astm_download(file_id, email, expires_on, checksum)
+    if not url:
+        return {"error": "drive_access_failed"}
+    return {"designation": designation, "download_url": url, "official_url": official_astm_url(code)}
+
+
 def astm_link_tail(
     message: str, answer: str, previous_question: str = "", *, customer_id: int | None = None,
 ) -> str:
@@ -323,7 +350,7 @@ def astm_link_tail(
     elif approved_files and len(codes) != 1:
         downloads.append("برای دریافت PDF، کد و ویرایش یک استاندارد را مشخص کنید.")
     elif approved_files:
-        from standard_customer_access import grant_standard_viewer, verified_google_email
+        from standard_customer_access import verified_google_email
 
         designation, file_id, expires_on, checksum = approved_files[0]
         if not customer_id:
@@ -331,11 +358,9 @@ def astm_link_tail(
         else:
             email = verified_google_email(customer_id)
             if not email:
-                downloads.append("برای دریافت PDF، [حساب گوگل خود را تأیید کنید](/standard-download-account).")
-            elif grant_standard_viewer(
-                file_id, email, expires_on, **({"expected_md5": checksum} if checksum else {})
-            ):
-                url = f"https://drive.google.com/uc?export=download&id={file_id}"
+                query = urlencode({"edition": designation})
+                downloads.append(f"برای دریافت PDF، [حساب گوگل خود را تأیید کنید](/standard-download-account?{query}).")
+            elif url := _grant_astm_download(file_id, email, expires_on, checksum):
                 if url not in answer_text:
                     downloads.append(f"- [دانلود PDF استاندارد ASTM {designation}]({url})")
             else:

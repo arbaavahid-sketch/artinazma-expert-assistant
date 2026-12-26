@@ -6,7 +6,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import JSONResponse, RedirectResponse
 
 from schemas.models import (
@@ -83,6 +83,7 @@ from auth_service import (
 )
 from ws_ticket_service import create_ticket
 from security_middleware import login_tracker
+from astm_link_service import customer_astm_download, normalize_astm_designation
 from standard_customer_access import google_account_configuration, verify_google_account
 
 logger = logging.getLogger("artin_scheduler")
@@ -94,14 +95,18 @@ _STANDARD_GOOGLE_COOKIE = "artin_standard_google"
 
 @router.post("/customers/standard-google/start")
 @limiter.limit("10/minute")
-def standard_google_start(request: Request, response: Response, customer=Depends(get_current_customer)):
+def standard_google_start(
+    request: Request, response: Response, edition: str = Query("", max_length=45),
+    customer=Depends(get_current_customer),
+):
     client_id, secret, redirect_uri = google_account_configuration()
     if not all((client_id, secret, redirect_uri)):
         raise HTTPException(503, detail="standard_google_not_configured")
     state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    designation = normalize_astm_designation(edition) or ""
     response.headers["Cache-Control"] = "no-store"
     response.set_cookie(
-        _STANDARD_GOOGLE_COOKIE, f"{customer['customer_id']}.{state}.{nonce}",
+        _STANDARD_GOOGLE_COOKIE, f"{customer['customer_id']}.{state}.{nonce}.{designation}",
         httponly=True, secure=_cookie_secure(), samesite="lax", max_age=600, path="/",
     )
     query = urlencode({
@@ -118,21 +123,44 @@ def standard_google_callback(
 ):
     status = "failed"
     cookie = request.cookies.get(_STANDARD_GOOGLE_COOKIE, "").split(".")
+    designation = ""
     if (
-        code and state.isascii() and len(cookie) == 3 and cookie[0] == str(customer["customer_id"])
+        state and state.isascii() and len(cookie) in (3, 4) and cookie[0] == str(customer["customer_id"])
         and hmac.compare_digest(cookie[1], state)
     ):
+        if len(cookie) == 4:
+            designation = normalize_astm_designation(cookie[3]) or ""
         try:
-            if verify_google_account(customer["customer_id"], code, cookie[2]):
+            if code and verify_google_account(customer["customer_id"], code, cookie[2]):
                 status = "connected"
         except Exception as exc:
             logger.warning("Standard Google account verification failed (%s)", type(exc).__name__)
+    params = {"status": status}
+    if designation:
+        params["edition"] = designation
     response = RedirectResponse(
-        f"/standard-download-account?status={status}", status_code=303,
+        f"/standard-download-account?{urlencode(params)}", status_code=303,
         headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
     )
     response.delete_cookie(_STANDARD_GOOGLE_COOKIE, path="/")
     return response
+
+
+@router.post("/customers/standard-google/download")
+@limiter.limit("10/minute")
+def standard_google_download(
+    request: Request, response: Response, edition: str = Query(..., max_length=45),
+    customer=Depends(get_current_customer),
+):
+    designation = normalize_astm_designation(edition)
+    result = customer_astm_download(designation, customer["customer_id"]) if designation else None
+    if not result:
+        raise HTTPException(404, detail="standard_pdf_not_found")
+    if result.get("error"):
+        status = 403 if result["error"] == "google_account_unverified" else 503
+        raise HTTPException(status, detail=result["error"])
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 REQUEST_UPDATE_UPLOAD_DIR = Path("uploads") / "customer_request_updates"

@@ -254,7 +254,7 @@ def test_guest_unverified_and_ambiguous_requests_never_share(registry, monkeypat
     assert "drive.google.com" not in astm.astm_link_tail(message, "")
     assert "drive.google.com" not in astm.astm_link_tail("دانلود ASTM D1945", "", customer_id=1)
     monkeypatch.setattr(access, "verified_google_email", lambda _: "")
-    assert "standard-download-account" in astm.astm_link_tail(message, "", customer_id=1)
+    assert "standard-download-account?edition=D1945-14" in astm.astm_link_tail(message, "", customer_id=1)
     share.assert_not_called()
     monkeypatch.setattr(access, "verified_google_email", lambda _: "verified@gmail.com")
     assert "restricted_pdf_14" in astm.astm_link_tail(message, "", customer_id=1)
@@ -306,7 +306,7 @@ def test_drive_grants_only_named_viewer_and_reuses_permission(tmp_path, monkeypa
     assert permissions.create.call_count == 1
 
 
-def test_google_oauth_requires_matching_session_state(authenticated_client, monkeypatch):
+def test_google_oauth_resumes_exact_edition_after_matching_state(authenticated_client, monkeypatch, registry):
     from routes import customers
 
     monkeypatch.setattr(customers, "google_account_configuration", lambda: (
@@ -316,17 +316,32 @@ def test_google_oauth_requires_matching_session_state(authenticated_client, monk
     monkeypatch.setattr(customers, "verify_google_account", verify)
     monkeypatch.setenv("COOKIE_SECURE", "false")
     auth = "/customers/standard-google"
+    grant = MagicMock(return_value=True)
+    monkeypatch.setattr(access, "grant_standard_viewer", grant)
+    _write(registry, {"D86-17": _entry("test_pdf_17"), "D86-15": _entry("test_pdf_15")})
     assert authenticated_client.post(f"{auth}/start").status_code == 200
     bad = authenticated_client.get(f"{auth}/callback?code=example&state=bad", follow_redirects=False)
     assert bad.headers["location"].endswith("status=failed")
     verify.assert_not_called()
-    start = authenticated_client.post(f"{auth}/start")
+    start = authenticated_client.post(f"{auth}/start", params={"edition": "ASTM D86-17"})
     values = parse_qs(urlsplit(start.json()["authorization_url"]).query)
     ok = authenticated_client.get(
         f"{auth}/callback", params={"state": values["state"][0], "code": "example"}, follow_redirects=False,
     )
-    assert ok.headers["location"].endswith("status=connected")
+    result = parse_qs(urlsplit(ok.headers["location"]).query)
+    assert result == {"status": ["connected"], "edition": ["D86-17"]}
     assert verify.call_args.args[1:] == ("example", values["nonce"][0])
+    grant.assert_not_called()
+    download = authenticated_client.post(f"{auth}/download", params={"edition": result["edition"][0]})
+    assert download.json() == {
+        "designation": "D86-17",
+        "download_url": "https://drive.google.com/uc?export=download&id=test_pdf_17",
+        "official_url": "https://store.astm.org/standards/d86",
+    }
+    grant.assert_called_once_with("test_pdf_17", "verified@example.com", None)
+    monkeypatch.setattr(access, "verified_google_email", lambda _: "")
+    assert authenticated_client.post(f"{auth}/download", params={"edition": "D86-15"}).status_code == 403
+    grant.assert_called_once()
 
 
 def test_google_email_requires_provider_proof_and_matches_customer(monkeypatch):

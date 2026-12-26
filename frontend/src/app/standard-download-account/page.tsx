@@ -1,16 +1,55 @@
 "use client";
 
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { apiUrl, customerFetch } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 
+type StandardDownload = { designation: string; download_url: string; official_url: string };
+
 function GoogleAccountConnection() {
   const { locale, dir } = useI18n();
   const en = locale === "en";
-  const status = useSearchParams().get("status");
+  const params = useSearchParams();
+  const status = params.get("status");
+  const edition = params.get("edition");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [download, setDownload] = useState<StandardDownload | null>(null);
+
+  useEffect(() => {
+    if (status !== "connected" || !edition) return;
+    const controller = new AbortController();
+    const query = new URLSearchParams({ edition });
+    const options = { signal: controller.signal, cache: "no-store" as const };
+
+    async function resumeDownload() {
+      try {
+        const session = await customerFetch(apiUrl("/customers/access"), options);
+        if (session.status === 401) return;
+        if (!session.ok) throw new Error();
+        const response = await customerFetch(apiUrl(`/customers/standard-google/download?${query}`), {
+          ...options, method: "POST",
+        });
+        if (response.status === 401) return;
+        if (!response.ok) {
+          if (response.status === 403) {
+            setError(en ? "This Artin account does not have a verified Google email." : "ایمیل گوگل برای این حساب آرتین تأیید نشده است.");
+            return;
+          }
+          throw new Error();
+        }
+        setDownload(await response.json());
+      } catch {
+        if (!controller.signal.aborted) {
+          setError(en ? "Could not open Drive access for this PDF. Request it again in Artin." : "دسترسی گوگل‌درایو برای این PDF برقرار نشد. دوباره در گفت‌وگو درخواستش کن.");
+        }
+      }
+    }
+
+    void resumeDownload();
+    return () => controller.abort();
+  }, [edition, en, status]);
 
   async function connect() {
     setBusy(true);
@@ -19,7 +58,8 @@ function GoogleAccountConnection() {
       const session = await customerFetch(apiUrl("/customers/access"), { cache: "no-store" });
       if (session.status === 401) return;
       if (!session.ok) throw new Error();
-      const response = await customerFetch(apiUrl("/customers/standard-google/start"), { method: "POST" });
+      const query = edition ? `?${new URLSearchParams({ edition })}` : "";
+      const response = await customerFetch(apiUrl(`/customers/standard-google/start${query}`), { method: "POST" });
       if (response.status === 401) return;
       if (response.status === 503) {
         setError(en ? "Google account verification is not configured." : "اتصال به گوگل هنوز روی سرور تنظیم نشده است.");
@@ -43,9 +83,24 @@ function GoogleAccountConnection() {
         {en ? "Google account for standard downloads" : "حساب گوگل برای دانلود استاندارد"}
       </h1>
       {status === "connected" ? (
-        <p role="status" className="mt-4 text-sm leading-7 text-[var(--foreground)]">
-          {en ? "Account verified. Return to the chat and request the PDF again." : "حساب گوگل تأیید شد. به گفت‌وگو برگردید و دوباره PDF استاندارد را درخواست کنید."}
-        </p>
+        <>
+          <p role="status" className="mt-4 text-sm leading-7 text-[var(--foreground)]">
+            {en ? "Google account verified." : "حساب گوگل تأیید شد."}
+            {!edition && (en ? " Return to the chat and request the PDF again." : " به گفت‌وگو برگردید و PDF استاندارد را درخواست کنید.")}
+            {edition && !download && !error && (en ? " Preparing your PDF download…" : " در حال آماده‌کردن لینک دانلود PDF…")}
+          </p>
+          {download && (
+            <div className="mt-4 flex flex-wrap gap-4 text-sm">
+              <a href={download.download_url} className="rounded-xl bg-[var(--brand-fill)] px-4 py-2 font-semibold text-white">
+                {en ? "Download PDF" : "دانلود PDF"} <bdi>{download.designation}</bdi>
+              </a>
+              <a href={download.official_url} className="py-2 text-[var(--foreground)] underline">
+                {en ? "Official ASTM page" : "صفحهٔ رسمی ASTM"}
+              </a>
+            </div>
+          )}
+          {error && <p role="alert" className="mt-3 text-sm text-[var(--color-danger-text)]">{error}</p>}
+        </>
       ) : (
         <>
           <p className="mt-4 text-sm leading-7 text-[var(--text-muted)]">
