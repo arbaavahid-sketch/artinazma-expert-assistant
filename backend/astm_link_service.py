@@ -260,19 +260,15 @@ def _approved_astm_files(code: str, request: str, entries: dict) -> list[tuple[s
     return links
 
 
-def _is_edition_selection(message: str, previous_question: str) -> bool:
+def _standalone_astm_edition(message: str) -> str | None:
     designation = normalize_astm_designation(message)
-    if not designation:
-        return False
-    code = designation.partition("-")[0]
-    return (
-        code in extract_astm_codes(previous_question)
-        and bool(_SOURCE_REQUEST_RE.search(previous_question) or _COPY_REQUEST_RE.search(previous_question))
-    )
+    if designation and designation.partition("-")[0] in extract_astm_codes(message):
+        return designation
+    return None
 
 
-def is_direct_astm_source_request(message: str, previous_question: str = "") -> bool:
-    if _is_edition_selection(message, previous_question):
+def is_direct_astm_source_request(message: str) -> bool:
+    if _standalone_astm_edition(message):
         return True
     return bool(
         extract_astm_codes(message)
@@ -286,8 +282,9 @@ def astm_link_tail(
 ) -> str:
     """Append the publisher's standard page and any approved per-edition downloads."""
     request = (message or "").translate(_DIGITS_AND_DASHES)
-    if _is_edition_selection(request, previous_question):
-        request = f"دانلود ASTM {normalize_astm_designation(request)}"
+    edition = _standalone_astm_edition(request)
+    if edition:
+        request = f"دانلود ASTM {edition}"
     asks_for_source = bool(_SOURCE_REQUEST_RE.search(request))
     asks_for_copy = bool(_COPY_REQUEST_RE.search(request))
     if not (asks_for_source or asks_for_copy):

@@ -141,9 +141,10 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
     await _send_safe(ws, {"type": "typing_start", "request_id": request_id})
 
     try:
+        from astm_link_service import is_direct_astm_source_request
         from routes.chat import (
             _build_chat_pipeline, _build_chat_metadata, _chat_astm_link_tail,
-            _direct_astm_answer, _is_direct_astm_request,
+            _direct_astm_answer,
         )
 
         body = ChatRequest(
@@ -151,11 +152,11 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
             customer_id=int(customer_id) if customer_id else None,
             user_id=f"customer_{customer_id}" if customer_id else "anonymous",
         )
+        direct_astm = is_direct_astm_source_request(message)
         pipeline = await asyncio.to_thread(
-            _build_chat_pipeline, body, ws.client.host if ws.client else "",
+            _build_chat_pipeline, body, ws.client.host if ws.client else "", direct_astm=direct_astm,
         )
         detected_domain = pipeline["detected_domain"]
-        direct_astm = _is_direct_astm_request(body)
         if direct_astm:
             pipeline["search_mode"] = "standard_download"
         context = pipeline["context"]

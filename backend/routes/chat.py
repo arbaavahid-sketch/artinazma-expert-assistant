@@ -152,10 +152,6 @@ def _previous_user_question(body: ChatRequest) -> str:
     )
 
 
-def _is_direct_astm_request(body: ChatRequest) -> bool:
-    return is_direct_astm_source_request(body.message, _previous_user_question(body))
-
-
 def _chat_astm_link_tail(body: ChatRequest, answer: str) -> str:
     return astm_link_tail(body.message, answer, _previous_user_question(body), customer_id=body.customer_id)
 
@@ -164,7 +160,7 @@ def _direct_astm_answer(body: ChatRequest) -> str:
     return _chat_astm_link_tail(body, "").strip() or "کد استاندارد ASTM را بررسی کنید. منبعی برای این کد پیدا نشد."
 
 
-def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
+def _build_chat_pipeline(body: ChatRequest, client_ip: str = "", *, direct_astm: bool = False) -> dict:
     """
     Shared pre-processing pipeline for /chat and /chat/stream.
     Returns a dict with all computed fields needed by both endpoints.
@@ -177,7 +173,7 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
     is_transform_followup = is_followup_transform_request(body.message)
     attachment_context = _attachment_context(body) if _is_document_request(body.message) or is_transform_followup else ""
     conversational = _is_conversational(body.message)
-    skip_retrieval = conversational or is_transform_followup or bool(attachment_context)
+    skip_retrieval = direct_astm or conversational or is_transform_followup or bool(attachment_context)
     requested_documents = requested_document_identifiers(body.message)
     internal_only = bool(requested_documents or re.search(
         r"(?:فقط|صرفاً|صرفا)\s+(?:از|بر\s*اساس|طبق)\s+(?:بانک|پایگاه) دانش|"
@@ -885,13 +881,15 @@ def _laboratory_answer(body: ChatRequest):
 @router.post("/chat", tags=["Chat"], summary="Send message and get AI response")
 @limiter.limit("20/minute")
 def chat(request: Request, body: ChatRequest = Depends(authorize_chat)):
-    p = _build_chat_pipeline(body, client_ip=(request.client.host if request.client else ""))
+    direct_astm = is_direct_astm_source_request(body.message)
+    p = _build_chat_pipeline(
+        body, client_ip=(request.client.host if request.client else ""), direct_astm=direct_astm,
+    )
 
     chat_requests_total.inc()
     chat_requests_by_intent.labels(intent=p["question_intent"]).inc()
 
     _t0 = _time.monotonic()
-    direct_astm = _is_direct_astm_request(body)
     laboratory = None if direct_astm else _laboratory_answer(body)
     if direct_astm:
         p["search_mode"] = "standard_download"
@@ -982,7 +980,10 @@ def chat(request: Request, body: ChatRequest = Depends(authorize_chat)):
 @limiter.limit("20/minute")
 def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
     """همان pipeline چت اما با پاسخ streaming (SSE)."""
-    p = _build_chat_pipeline(body, client_ip=(request.client.host if request.client else ""))
+    direct_astm = is_direct_astm_source_request(body.message)
+    p = _build_chat_pipeline(
+        body, client_ip=(request.client.host if request.client else ""), direct_astm=direct_astm,
+    )
     detected_domain = p["detected_domain"]
     allow_company_reference = p["allow_company_reference"]
     is_transform_followup = p["is_transform_followup"]
@@ -1030,7 +1031,6 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
             )
 
     def event_generator():
-        direct_astm = _is_direct_astm_request(body)
         laboratory = None if direct_astm else _laboratory_answer(body)
         if direct_astm:
             p["search_mode"] = "standard_download"

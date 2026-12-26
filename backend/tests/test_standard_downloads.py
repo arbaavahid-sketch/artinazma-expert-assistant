@@ -224,7 +224,12 @@ def test_plain_d86_request_shows_available_editions_without_ai(authenticated_cli
 
     selection = {
         "message": "ASTM D86-17",
-        "history": [{"role": "user", "content": body["message"]}, {"role": "assistant", "content": answer}],
+        "history": [
+            {"role": "user", "content": body["message"]},
+            {"role": "assistant", "content": answer},
+            {"role": "user", "content": "ASTM D86-17"},
+            {"role": "assistant", "content": "اطلاعات فنی نسخهٔ ۲۰۱۷"},
+        ],
     }
     response = authenticated_client.post("/chat/stream", json=selection)
     events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
@@ -232,8 +237,10 @@ def test_plain_d86_request_shows_available_editions_without_ai(authenticated_cli
     assert "id=test_pdf_17" in selected and "id=test_pdf_15" not in selected
     assert "store.astm.org/standards/d86" in selected
     model.assert_not_called()
-    assert not astm.is_direct_astm_source_request("ASTM D86-17", "دانلود ASTM D1945")
-    assert not astm.is_direct_astm_source_request("ASTM D86-17", "ASTM D86 چیست؟")
+    assert astm.is_direct_astm_source_request("ASTM D86-17")
+    assert astm.is_direct_astm_source_request("D 86 - 17")
+    assert not astm.is_direct_astm_source_request("C10-40")
+    assert not astm.is_direct_astm_source_request("ASTM D86-17 چیست؟")
 
 
 def test_guest_unverified_and_ambiguous_requests_never_share(registry, monkeypatch):
