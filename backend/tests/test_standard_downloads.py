@@ -304,6 +304,13 @@ def test_drive_grants_only_named_viewer_and_reuses_permission(tmp_path, monkeypa
     }
     assert access.grant_standard_viewer("test_file", "verified@gmail.com", None)
     assert permissions.create.call_count == 1
+    for role in ("owner", "writer"):
+        listed.return_value = {
+            "permissions": [{"type": "user", "role": role, "emailAddress": "verified@gmail.com"}],
+        }
+        assert access.grant_standard_viewer("test_file", "verified@gmail.com", None)
+    assert permissions.create.call_count == 1
+    permissions.update.assert_not_called()
 
 
 def test_google_oauth_resumes_exact_edition_after_matching_state(authenticated_client, monkeypatch, registry):

@@ -141,7 +141,8 @@ def grant_standard_viewer(
             if existing:
                 expiry = existing.get("expirationTime")
                 expiry_date = datetime.fromisoformat(expiry.replace("Z", "+00:00")) if expiry else None
-                return existing.get("role") == "reader" and (
+                # Existing Drive rights suffice. Creation below still grants only Viewer.
+                return existing.get("role") in {"reader", "commenter", "writer", "fileOrganizer", "organizer", "owner"} and (
                     not cutoff or (expiry_date is not None and expiry_date <= cutoff)
                 ) and (not expiry_date or expiry_date > datetime.now(timezone.utc))
 
