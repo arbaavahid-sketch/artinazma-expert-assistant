@@ -15,6 +15,11 @@ storage/app.db-shm
 storage/app.db-wal
 storage/app.log
 storage/backups/
+storage/approved_standard_downloads.json
+storage/approved_standard_downloads.lock
+storage/astm_inventory_downloads.json
+storage/sharing-credentials/
+storage/standard_sharing/
 google-service-account.json
 
 # فایل‌های موقت آپلود کاربر و تست.

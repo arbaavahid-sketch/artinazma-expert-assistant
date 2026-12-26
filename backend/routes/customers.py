@@ -1,10 +1,13 @@
+import hmac
 import logging
 import re
+import secrets
 import uuid
 from pathlib import Path
+from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import JSONResponse, RedirectResponse
 
 from schemas.models import (
     CustomerRequestCreate,
@@ -71,6 +74,7 @@ from telegram_service import (
 )
 import threading
 from auth_service import (
+    _cookie_secure,
     create_access_token,
     get_current_customer,
     require_customer_match,
@@ -79,10 +83,57 @@ from auth_service import (
 )
 from ws_ticket_service import create_ticket
 from security_middleware import login_tracker
+from standard_customer_access import google_account_configuration, verify_google_account
 
 logger = logging.getLogger("artin_scheduler")
 
 router = APIRouter()
+
+_STANDARD_GOOGLE_COOKIE = "artin_standard_google"
+
+
+@router.post("/customers/standard-google/start")
+@limiter.limit("10/minute")
+def standard_google_start(request: Request, response: Response, customer=Depends(get_current_customer)):
+    client_id, secret, redirect_uri = google_account_configuration()
+    if not all((client_id, secret, redirect_uri)):
+        raise HTTPException(503, detail="standard_google_not_configured")
+    state, nonce = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+    response.headers["Cache-Control"] = "no-store"
+    response.set_cookie(
+        _STANDARD_GOOGLE_COOKIE, f"{customer['customer_id']}.{state}.{nonce}",
+        httponly=True, secure=_cookie_secure(), samesite="lax", max_age=600, path="/",
+    )
+    query = urlencode({
+        "client_id": client_id, "redirect_uri": redirect_uri, "response_type": "code",
+        "scope": "openid email", "state": state, "nonce": nonce, "prompt": "select_account",
+    })
+    return {"authorization_url": f"https://accounts.google.com/o/oauth2/v2/auth?{query}"}
+
+
+@router.get("/customers/standard-google/callback", include_in_schema=False)
+@limiter.limit("10/minute")
+def standard_google_callback(
+    request: Request, code: str = "", state: str = "", customer=Depends(get_current_customer),
+):
+    status = "failed"
+    cookie = request.cookies.get(_STANDARD_GOOGLE_COOKIE, "").split(".")
+    if (
+        code and state.isascii() and len(cookie) == 3 and cookie[0] == str(customer["customer_id"])
+        and hmac.compare_digest(cookie[1], state)
+    ):
+        try:
+            if verify_google_account(customer["customer_id"], code, cookie[2]):
+                status = "connected"
+        except Exception as exc:
+            logger.warning("Standard Google account verification failed (%s)", type(exc).__name__)
+    response = RedirectResponse(
+        f"/standard-download-account?status={status}", status_code=303,
+        headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+    )
+    response.delete_cookie(_STANDARD_GOOGLE_COOKIE, path="/")
+    return response
+
 
 REQUEST_UPDATE_UPLOAD_DIR = Path("uploads") / "customer_request_updates"
 REQUEST_UPDATE_UPLOAD_DIR.mkdir(parents=True, exist_ok=True)

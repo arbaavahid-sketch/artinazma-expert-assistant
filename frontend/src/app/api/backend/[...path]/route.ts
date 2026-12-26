@@ -49,6 +49,7 @@ async function proxy(
 ) {
   const { path } = await params;
   const backendPath = path.join("/");
+  const isStandardGoogleCallback = backendPath === "customers/standard-google/callback";
   const { search } = new URL(request.url);
   const backendUrl = `${BACKEND_URL}/${backendPath}${search}`;
   const contentType = request.headers.get("content-type") || "";
@@ -58,6 +59,7 @@ async function proxy(
       method: request.method,
       headers: copyForwardHeaders(request, contentType),
       body: await getProxyBody(request),
+      ...(isStandardGoogleCallback ? { redirect: "manual" } : {}),
     });
 
     const responseHeaders = new Headers();
@@ -65,6 +67,14 @@ async function proxy(
 
     if (responseContentType) {
       responseHeaders.set("content-type", responseContentType);
+    }
+    if (isStandardGoogleCallback && res.status === 303) {
+      const location = res.headers.get("location") || "";
+      if (!/^\/standard-download-account\?status=(connected|failed)$/.test(location)) {
+        return NextResponse.json({ detail: "Invalid Google account callback." }, { status: 502 });
+      }
+      responseHeaders.set("location", location);
+      responseHeaders.set("referrer-policy", "no-referrer");
     }
 
     for (const name of ["cache-control", "content-disposition", "retry-after", "x-accel-buffering"]) {

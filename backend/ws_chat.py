@@ -141,7 +141,10 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
     await _send_safe(ws, {"type": "typing_start", "request_id": request_id})
 
     try:
-        from routes.chat import _build_chat_pipeline, _build_chat_metadata
+        from routes.chat import (
+            _build_chat_pipeline, _build_chat_metadata, _chat_astm_link_tail,
+            _direct_astm_answer, _is_direct_astm_request,
+        )
 
         body = ChatRequest(
             message=message, history=history,
@@ -152,6 +155,9 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
             _build_chat_pipeline, body, ws.client.host if ws.client else "",
         )
         detected_domain = pipeline["detected_domain"]
+        direct_astm = _is_direct_astm_request(body)
+        if direct_astm:
+            pipeline["search_mode"] = "standard_download"
         context = pipeline["context"]
         sources = pipeline["sources"]
         # Preserve the WebSocket protocol's filename list for existing clients.
@@ -172,7 +178,7 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
 
         full_answer = ""
         try:
-            for chunk in ask_expert_assistant_stream(
+            chunks = [await asyncio.to_thread(_direct_astm_answer, body)] if direct_astm else ask_expert_assistant_stream(
                 message=message,
                 context=context,
                 history=pipeline["history"],
@@ -180,7 +186,8 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
                 allow_web_search=pipeline["allow_web_search"],
                 customer_context=pipeline["customer_context"],
                 use_live_web=pipeline["use_live_web"],
-            ):
+            )
+            for chunk in chunks:
                 full_answer += chunk
                 await _send_safe(ws, {
                     "type": "chunk",
@@ -195,9 +202,19 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
         else:
             from edition_years import strip_unsupported_editions
 
-            cleaned = strip_unsupported_editions(full_answer, context)
+            cleaned = full_answer if direct_astm else strip_unsupported_editions(full_answer, context)
             final_text = cleaned if cleaned != full_answer else None
             full_answer = cleaned
+            astm_tail = "" if direct_astm else await asyncio.to_thread(_chat_astm_link_tail, body, full_answer)
+            if astm_tail:
+                full_answer += astm_tail
+                if final_text is not None:
+                    final_text = full_answer
+                await _send_safe(ws, {
+                    "type": "chunk",
+                    "request_id": request_id,
+                    "text": astm_tail,
+                })
 
         question_id = None
         memory_id = None
@@ -207,7 +224,7 @@ async def _handle_chat_message(ws: WebSocket, msg: dict, customer_id: Optional[s
                 answer=full_answer,
                 sources=sources,
                 detected_domain=detected_domain,
-                metadata=_build_chat_metadata(pipeline, "ai"),
+                metadata=_build_chat_metadata(pipeline, "standard_download" if direct_astm else "ai"),
             )
             if customer_id and customer_id != "anonymous":
                 memory_id = save_user_memory(

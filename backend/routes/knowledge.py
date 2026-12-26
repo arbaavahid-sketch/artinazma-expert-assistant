@@ -7,7 +7,8 @@ from datetime import datetime, timezone
 
 from fastapi import APIRouter, Request, UploadFile, File, Form, Depends, HTTPException
 from fastapi.responses import FileResponse, Response
-from typing import Optional
+from typing import Literal, Optional
+from pydantic import BaseModel, Field
 
 from schemas.models import GoogleDriveSyncRequest, KnowledgeSearchRequest, ChunkUpdateRequest
 from utils.deps import limiter, require_admin
@@ -24,6 +25,7 @@ from local_search_service import local_search_knowledge_base
 from google_drive_service import sync_google_drive_folder
 from db_service import log_knowledge_action, get_knowledge_audit_log, clear_knowledge_audit_log
 from artinazma_index_service import rebuild_artinazma_index, load_index
+from standard_download_import import IMPORT_COLUMNS, MAX_CSV_LENGTH, ImportValidationError, import_standard_downloads
 
 logger = logging.getLogger("artin_scheduler")
 
@@ -365,6 +367,32 @@ def export_knowledge_csv(_=Depends(require_admin)):
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": "attachment; filename=knowledge_base.csv"},
     )
+
+
+class StandardDownloadImportRequest(BaseModel):
+    csv: str = Field(min_length=1, max_length=MAX_CSV_LENGTH)
+    shared_license_reference: str = Field(default="", max_length=500)
+    confirmed_customer_distribution: Literal[True]
+
+
+@router.get("/admin/knowledge/standard-downloads/template")
+def standard_download_import_template(_=Depends(require_admin)):
+    return Response(
+        content=(",".join(IMPORT_COLUMNS) + "\r\n").encode("utf-8-sig"),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=approved-standard-downloads.csv"},
+    )
+
+
+@router.post("/admin/knowledge/standard-downloads/import")
+def import_standard_download_list(body: StandardDownloadImportRequest, _=Depends(require_admin)):
+    try:
+        return import_standard_downloads(body.csv, body.shared_license_reference)
+    except ImportValidationError as exc:
+        raise HTTPException(status_code=422, detail={"message": str(exc), "row": exc.row}) from exc
+    except (OSError, ValueError) as exc:
+        logger.exception("Could not save an approved standard download import")
+        raise HTTPException(status_code=500, detail="ذخیرهٔ فهرست دانلودهای مجاز ناموفق بود.") from exc
 
 
 @router.post("/knowledge/index-artinazma-site")

@@ -21,6 +21,7 @@ import KnowledgeAuditLog from "./KnowledgeAuditLog";
 import KnowledgeFileList from "./KnowledgeFileList";
 import KnowledgePreviewPanel from "./KnowledgePreviewPanel";
 import KnowledgeSearchResults from "./KnowledgeSearchResults";
+import StandardDownloadImport from "./StandardDownloadImport";
 import {
   buildDriveSyncSummary,
   formatDateTime,
@@ -473,6 +474,8 @@ export default function KnowledgePage() {
             {isEn ? "Refresh status" : "بروزرسانی وضعیت"}
           </button>
         </div>
+
+        <StandardDownloadImport isEn={isEn} />
 
         <div className="mb-6 grid grid-cols-2 gap-2 md:grid-cols-3 xl:grid-cols-6">
           <div className="rounded-xl border border-[var(--border-soft)] bg-[var(--surface)] p-3 sm:p-4 shadow-sm">

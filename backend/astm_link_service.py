@@ -15,10 +15,13 @@
 فراخوان باید لینک را با یک احتیاط نرم بدهد — نه اینکه پاسخ را بلاک کند.
 """
 
+import json
+import logging
 import os
 import re
-import logging
 import threading
+from datetime import date
+from pathlib import Path
 
 import requests
 
@@ -38,6 +41,7 @@ _LOCK = threading.Lock()
 # پذیرفته می‌شوند. کدِ لختِ D (مثل «D445») برای سازگاری با رفتار قبلی حفظ می‌شود.
 _PREFIXED_RE = re.compile(r"ASTM\s*[-:]?\s*([A-Za-z])\s*0*(\d{1,5})", re.IGNORECASE)
 _BARE_D_RE = re.compile(r"\bD\s*0*(\d{2,5})\b", re.IGNORECASE)
+_DIGITS_AND_DASHES = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩–—−", "01234567890123456789---")
 
 
 def _normalize(code: str) -> str:
@@ -53,7 +57,7 @@ def extract_astm_codes(text: str) -> list[str]:
     کدهای ASTM را از متن استخراج می‌کند و به شکل «A106»/«D445» برمی‌گرداند
     (حرف بزرگ + عدد بدون صفرِ ابتدایی)، بدون تکرار و به ترتیب ظهور.
     """
-    text = text or ""
+    text = (text or "").translate(_DIGITS_AND_DASHES)
     codes: list[str] = []
     seen: set[str] = set()
     for series, num in _PREFIXED_RE.findall(text):
@@ -121,44 +125,231 @@ _SOURCE_REQUEST_RE = re.compile(
     r"لینک|link|url|آدرس|دانلود|download|خرید|بخرم|تهیه|بگیرم|کجا",
     re.IGNORECASE,
 )
+_COPY_REQUEST_RE = re.compile(
+    r"\b(?:pdf|file|copy)\b|\bneed\s+(?:the\s+)?(?:ASTM|standard)\b"
+    r"|فایل|نسخه|متن\s*کامل|نیاز\s*(?:دار|داشت)|لازم\s*(?:دار|داشت)|می[‌ ]?خوام",
+    re.IGNORECASE,
+)
+_TECHNICAL_QUESTION_RE = re.compile(
+    r"چطور|چگونه|چرا|چیست|چیه|توضیح|تفاوت|مقایسه|تفسیر|روش\s+(?:آزمون|تست)"
+    r"|\b(?:what|why|how|explain|compare|difference)\b",
+    re.IGNORECASE,
+)
+_LATEST_RE = re.compile(
+    r"\b(?:latest|current|newest)\b|آخرین|جدیدترین|به[‌ ]?روز|(?:نسخه|ویرایش)[ِٔ‌ی ]*\s*(?:جاری|جدید)",
+    re.IGNORECASE,
+)
+_EDITION_RE = re.compile(
+    r"(?P<year>\d{4}|\d{2})(?P<revision>[a-z]?)"
+    r"(?:(?:\s*\((?P<reapproved>\d{4})\))|r(?P<short_reapproval>\d{2}))?"
+    r"(?P<editorial>e\d+)?(?![\w(])",
+    re.IGNORECASE,
+)
+_EDITION_YEAR_RE = re.compile(
+    r"(?:نسخه|ویرایش|سال|edition|revision|year)[ِٔ‌ی]*\s*[:：]?\s*(\d{4})\b",
+    re.IGNORECASE,
+)
+_APPROVED_DOWNLOADS = Path(__file__).resolve().parent / "storage" / "approved_standard_downloads.json"
+_INVENTORY_DOWNLOADS = _APPROVED_DOWNLOADS.with_name("astm_inventory_downloads.json")
+_APP_DOWNLOAD_LINE = re.compile(
+    r"^- \[دانلود PDF استاندارد ASTM [A-Z][^\]\n]+\]"
+    r"\(https://drive\.google\.com/uc\?export=download&id=[A-Za-z0-9_-]+\)$",
+    re.MULTILINE,
+)
 
 
-def astm_link_tail(message: str, answer: str) -> str:
-    """
-    بلوکِ لینکِ رسمیِ ASTM را می‌سازد تا در انتهای پاسخ الحاق شود — فقط وقتی کاربر
-    لینک/منبع/خرید یک استاندارد را خواسته و مدل خودش لینک را نداده باشد.
+def remove_standard_download_links(answer: str) -> str:
+    """Keep earlier download URLs out of the model's conversation context."""
+    return _APP_DOWNLOAD_LINE.sub("", answer).rstrip()
 
-    چرا: URLِ رسمی ۱۰۰٪ از روی کد قطعی است (store.astm.org/standards/d<کد>)، ولی
-    مدل گاهی دستورِ «این لینک را بده» را نادیده می‌گیرد و به امتناعِ کپی‌رایت
-    برمی‌گردد. پس به‌جای تکیه به مدل، لینک را قطعی الحاق می‌کنیم.
 
-    اگر پاسخ خالی باشد یا لینک قبلاً در آن آمده باشد، چیزی اضافه نمی‌شود.
-    """
-    if not _SOURCE_REQUEST_RE.search(message or ""):
+def _read_download_registry(path: Path) -> dict:
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        logger.warning("Cannot read the approved standard downloads registry", exc_info=True)
+        return {}
+    return entries if isinstance(entries, dict) else {}
+
+
+def _approved_downloads() -> dict:
+    return _read_download_registry(_INVENTORY_DOWNLOADS) | _read_download_registry(_APPROVED_DOWNLOADS)
+
+
+def _canonical_edition_suffix(edition: re.Match) -> str:
+    reapproved = edition["reapproved"]
+    if edition["short_reapproval"]:
+        short = int(edition["short_reapproval"])
+        reapproved = str(2000 + short if short < 50 else 1900 + short)
+    suffix = edition["year"][-2:] + edition["revision"].lower()
+    suffix += f"({reapproved})" if reapproved else ""
+    return suffix + (edition["editorial"] or "").lower()
+
+
+def normalize_astm_designation(value: str) -> str | None:
+    """Canonical code and explicit edition for the approved-download registry."""
+    designation = re.fullmatch(
+        r"(?:ASTM\s+)?([A-Z])\s*(\d{1,5})\s*-\s*(.+)",
+        value.strip().translate(_DIGITS_AND_DASHES),
+        re.IGNORECASE | re.ASCII,
+    )
+    if not designation:
+        return None
+    edition = _EDITION_RE.fullmatch(designation[3])
+    if not edition:
+        return None
+    return f"{designation[1].upper()}{int(designation[2])}-{_canonical_edition_suffix(edition)}"
+
+
+def _approved_astm_files(code: str, request: str, entries: dict) -> list[tuple[str, str, str | None, str | None]]:
+    code_pattern = rf"\b{code[0]}\s*0*{code[1:]}\b"
+    requested_editions = set()
+    for code_match in re.finditer(code_pattern, request, re.IGNORECASE):
+        after_code = request[code_match.end():]
+        hyphen = re.match(r"\s*-\s*", after_code)
+        if hyphen:
+            edition = _EDITION_RE.match(after_code[hyphen.end():])
+            if edition is None:
+                # An explicit but unrecognized edition must not select a different file.
+                return []
+            requested_editions.add(_canonical_edition_suffix(edition))
+        else:
+            year = re.match(r"\s*\((\d{4})\)|\s+(\d{4})\b", after_code)
+            if year:
+                requested_editions.add((year[1] or year[2])[-2:])
+    requested_years = {year[-2:] for year in _EDITION_YEAR_RE.findall(request)}
+    if requested_years:
+        if requested_editions:
+            requested_editions = {suffix for suffix in requested_editions if suffix[:2] in requested_years}
+            if not requested_editions:
+                return []
+        else:
+            requested_editions = requested_years
+
+    links = []
+    for designation, entry in sorted(entries.items()):
+        if not designation.startswith(f"{code}-") or not isinstance(entry, dict):
+            continue
+        suffix = designation.removeprefix(f"{code}-")
+        edition = _EDITION_RE.fullmatch(suffix)
+        if not edition or len(edition["year"]) != 2 or (requested_editions and suffix not in requested_editions):
+            continue
+        file_id = entry.get("drive_file_id")
+        license_reference = entry.get("license_reference")
+        if not isinstance(file_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", file_id):
+            continue
+        checksum = None
+        if entry.get("distribution") == "astm_inventory":
+            checksum = entry.get("md5_checksum")
+            if not isinstance(checksum, str) or not re.fullmatch(r"[a-f0-9]{32}", checksum):
+                continue
+        elif (
+            entry.get("distribution") not in {"public_download", "customer_download"}
+            or not isinstance(license_reference, str) or not license_reference.strip()
+        ):
+            continue
+        if "expires_on" in entry:
+            try:
+                if date.fromisoformat(entry["expires_on"]) < date.today():
+                    continue
+            except (TypeError, ValueError):
+                continue
+        links.append((designation, file_id, entry.get("expires_on"), checksum))
+    return links
+
+
+def _is_edition_selection(message: str, previous_question: str) -> bool:
+    designation = normalize_astm_designation(message)
+    if not designation:
+        return False
+    code = designation.partition("-")[0]
+    return (
+        code in extract_astm_codes(previous_question)
+        and bool(_SOURCE_REQUEST_RE.search(previous_question) or _COPY_REQUEST_RE.search(previous_question))
+    )
+
+
+def is_direct_astm_source_request(message: str, previous_question: str = "") -> bool:
+    if _is_edition_selection(message, previous_question):
+        return True
+    return bool(
+        extract_astm_codes(message)
+        and (_SOURCE_REQUEST_RE.search(message) or _COPY_REQUEST_RE.search(message))
+        and not _TECHNICAL_QUESTION_RE.search(message)
+    )
+
+
+def astm_link_tail(
+    message: str, answer: str, previous_question: str = "", *, customer_id: int | None = None,
+) -> str:
+    """Append the publisher's standard page and any approved per-edition downloads."""
+    request = (message or "").translate(_DIGITS_AND_DASHES)
+    if _is_edition_selection(request, previous_question):
+        request = f"دانلود ASTM {normalize_astm_designation(request)}"
+    asks_for_source = bool(_SOURCE_REQUEST_RE.search(request))
+    asks_for_copy = bool(_COPY_REQUEST_RE.search(request))
+    if not (asks_for_source or asks_for_copy):
         return ""
 
-    codes = extract_astm_codes(message)
+    codes = extract_astm_codes(request)
+    if not codes and re.search(r"دانلودش|لینکش|فایلش|نسخه|استاندارد|\b(?:standard|it)\b", request, re.I):
+        previous = previous_question.translate(_DIGITS_AND_DASHES)
+        previous_codes = extract_astm_codes(previous)
+        if len(previous_codes) == 1:
+            codes = previous_codes
+            if not _EDITION_YEAR_RE.search(request):
+                request = f"{previous}\n{request}"
     if not codes:
         return ""
 
     answer_text = answer or ""
-    lines: list[str] = []
+    entries = {} if _LATEST_RE.search(request) else _approved_downloads()
+    downloads: list[str] = []
+    official: list[str] = []
+    approved_files = []
     for code in codes:
-        # کدِ قطعاً نامعتبر (۴۰۴) را الحاق نکن؛ خطای شبکه/نامشخص را لینک بده.
-        if verify_astm_code(code) is False:
-            continue
+        approved = _approved_astm_files(code, request, entries)
+        approved_files.extend(approved)
         url = official_astm_url(code)
-        if url in answer_text:
+        if url in answer_text or (not approved and verify_astm_code(code) is False):
             continue
-        lines.append(f"- {code}: {url}")
+        official.append(f"- [{code}]({url})")
 
-    if not lines:
-        return ""
+    if len(approved_files) > 1 and len(codes) == 1:
+        editions = [f"`{designation}`" for designation, *_ in approved_files]
+        downloads.append(
+            "ویرایش‌های موجود برای دانلود: " + "، ".join(editions)
+            + f"\n\nویرایش موردنظرت را مشخص کن. مثلاً «لینک دانلود ASTM {approved_files[-1][0]}»."
+        )
+    elif approved_files and len(codes) != 1:
+        downloads.append("برای دریافت PDF، کد و ویرایش یک استاندارد را مشخص کنید.")
+    elif approved_files:
+        from standard_customer_access import grant_standard_viewer, verified_google_email
 
-    return (
-        "\n\nلینک رسمی استاندارد (صفحهٔ خرید/مشاهدهٔ نسخهٔ به‌روز در ASTM):\n"
-        + "\n".join(lines)
-    )
+        designation, file_id, expires_on, checksum = approved_files[0]
+        if not customer_id:
+            downloads.append("برای دریافت PDF، [وارد حساب آرتین شوید](/customer-login).")
+        else:
+            email = verified_google_email(customer_id)
+            if not email:
+                downloads.append("برای دریافت PDF، [حساب گوگل خود را تأیید کنید](/standard-download-account).")
+            elif grant_standard_viewer(
+                file_id, email, expires_on, **({"expected_md5": checksum} if checksum else {})
+            ):
+                url = f"https://drive.google.com/uc?export=download&id={file_id}"
+                if url not in answer_text:
+                    downloads.append(f"- [دانلود PDF استاندارد ASTM {designation}]({url})")
+            else:
+                downloads.append("دسترسی گوگل‌درایو به این PDF برقرار نشد.")
+
+    sections = []
+    if downloads:
+        sections.append("\n".join(downloads))
+    if official:
+        sections.append("صفحهٔ رسمی خرید و مشاهده در ASTM\n" + "\n".join(official))
+    return "\n\n" + "\n\n".join(sections) if sections else ""
 
 
 def build_official_links(codes: list[str], known_codes: set[str]) -> str:

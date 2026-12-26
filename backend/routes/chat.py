@@ -36,6 +36,8 @@ from astm_link_service import (
     seed_valid,
     extract_astm_codes,
     astm_link_tail,
+    is_direct_astm_source_request,
+    remove_standard_download_links,
 )
 from local_search_service import local_search_knowledge_base, build_local_answer
 from knowledge_service import search_knowledge_base
@@ -142,6 +144,24 @@ def _is_conversational(message: str) -> bool:
 
 def _is_document_request(message: str) -> bool:
     return bool(re.search(r"فایل|سند|پی.?دی.?اف|متن استاندارد|استانداردی که|استاندارد که|مراحل کار|دانش.?ها|extract|document|pdf|verbatim|file", message, re.I))
+
+
+def _previous_user_question(body: ChatRequest) -> str:
+    return next(
+        (turn.content for turn in reversed(body.history or []) if turn.role == "user"), ""
+    )
+
+
+def _is_direct_astm_request(body: ChatRequest) -> bool:
+    return is_direct_astm_source_request(body.message, _previous_user_question(body))
+
+
+def _chat_astm_link_tail(body: ChatRequest, answer: str) -> str:
+    return astm_link_tail(body.message, answer, _previous_user_question(body), customer_id=body.customer_id)
+
+
+def _direct_astm_answer(body: ChatRequest) -> str:
+    return _chat_astm_link_tail(body, "").strip() or "کد استاندارد ASTM را بررسی کنید. منبعی برای این کد پیدا نشد."
 
 
 def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
@@ -577,7 +597,10 @@ def _build_chat_pipeline(body: ChatRequest, client_ip: str = "") -> dict:
 
     # ── History (last 6 turns) ──
     history = [
-        {"role": item.role, "content": item.content}
+        {
+            "role": item.role,
+            "content": remove_standard_download_links(item.content) if item.role == "assistant" else item.content,
+        }
         for item in (body.history or [])[-24:]
         if item.role in ["user", "assistant"] and item.content
     ]
@@ -868,11 +891,16 @@ def chat(request: Request, body: ChatRequest = Depends(authorize_chat)):
     chat_requests_by_intent.labels(intent=p["question_intent"]).inc()
 
     _t0 = _time.monotonic()
-    laboratory = _laboratory_answer(body)
+    direct_astm = _is_direct_astm_request(body)
+    laboratory = None if direct_astm else _laboratory_answer(body)
+    if direct_astm:
+        p["search_mode"] = "standard_download"
     if laboratory:
         p["search_mode"] = "laboratory_calculation"
     try:
-        if laboratory:
+        if direct_astm:
+            answer, answer_mode = _direct_astm_answer(body), "standard_download"
+        elif laboratory:
             answer, answer_mode = laboratory["answer"], "laboratory"
         else:
             answer = ask_expert_assistant(
@@ -893,11 +921,11 @@ def chat(request: Request, body: ChatRequest = Depends(authorize_chat)):
         answer = build_local_answer(body.message, p["related_docs"])
         answer_mode = "local"
 
-    # لینک رسمی ASTM را قطعی الحاق کن (به مدل تکیه نکن — گاهی نادیده می‌گیرد).
-    answer = f"{answer}{astm_link_tail(body.message, answer)}"
     # Edition years (D323-26) only stay when the sources or the answer's own links show them.
     if answer_mode == "ai":
         answer = strip_unsupported_editions(answer, p["context"])
+    if not direct_astm:
+        answer += _chat_astm_link_tail(body, answer)
 
     _response_time_ms = int((_time.monotonic() - _t0) * 1000)
     ai_response_duration.observe(_response_time_ms / 1000)
@@ -975,6 +1003,7 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
         and not body.customer_id
         and not is_transform_followup
         and not p.get("library_resources")
+        and not p.get("has_astm_code")
         and not body.chemical_cid
         and not _is_solution_question(body.message)
     )
@@ -1001,7 +1030,10 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
             )
 
     def event_generator():
-        laboratory = _laboratory_answer(body)
+        direct_astm = _is_direct_astm_request(body)
+        laboratory = None if direct_astm else _laboratory_answer(body)
+        if direct_astm:
+            p["search_mode"] = "standard_download"
         if laboratory:
             p["search_mode"] = "laboratory_calculation"
         meta = {
@@ -1026,6 +1058,10 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
         _stream_t0 = _time.monotonic()
         answer_mode = "ai"
         try:
+            if direct_astm:
+                answer_mode = "standard_download"
+                full_answer = _direct_astm_answer(body)
+                yield f"data: {_json_local.dumps({'type': 'chunk', 'text': full_answer}, ensure_ascii=False)}\n\n"
             if laboratory:
                 answer_mode = "laboratory"
                 text = laboratory["answer"]
@@ -1033,7 +1069,7 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
                     full_answer += text[i:i+80]
                     chunk_payload = {"type": "chunk", "text": text[i:i + 80]}
                     yield f"data: {_json_local.dumps(chunk_payload, ensure_ascii=False)}\n\n"
-            for chunk in ([] if laboratory else ask_expert_assistant_stream(
+            for chunk in ([] if laboratory or direct_astm else ask_expert_assistant_stream(
                 message=body.message,
                 context=context,
                 history=history,
@@ -1066,15 +1102,6 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
             yield f"data: {_json_local.dumps(err, ensure_ascii=False)}\n\n"
             full_answer = _err_msg
 
-        # لینک رسمی ASTM را قطعی به انتها الحاق کن و به‌صورت یک chunk نهایی بفرست
-        # (فقط اگر کاربر لینک/منبع خواسته و مدل خودش نداده باشد). مدل گاهی این لینک
-        # را نمی‌دهد؛ URL قطعی است پس به مدل تکیه نمی‌کنیم.
-        if answer_mode != "error":
-            _astm_tail = astm_link_tail(body.message, full_answer)
-            if _astm_tail:
-                full_answer += _astm_tail
-                yield f"data: {_json_local.dumps({'type': 'chunk', 'text': _astm_tail}, ensure_ascii=False)}\n\n"
-
         # Edition years the sources do not show are removed from the whole answer.
         # The chunks are already on screen, so the corrected text rides on "done"
         # for the page to swap in; it is also what gets saved and cached.
@@ -1083,6 +1110,14 @@ def chat_stream(request: Request, body: ChatRequest = Depends(authorize_chat)):
             _cleaned = strip_unsupported_editions(full_answer, context)
             if _cleaned != full_answer:
                 full_answer = final_text = _cleaned
+
+        if answer_mode not in {"error", "standard_download"}:
+            astm_tail = _chat_astm_link_tail(body, full_answer)
+            if astm_tail:
+                full_answer += astm_tail
+                if final_text is not None:
+                    final_text = full_answer
+                yield f"data: {_json_local.dumps({'type': 'chunk', 'text': astm_tail}, ensure_ascii=False)}\n\n"
 
         question_id = None
         try:
